@@ -61,15 +61,13 @@ import com.example.playeragent.service.PlayerAgentForegroundService
 import com.example.playeragent.service.PlayerNotificationListenerService
 import com.example.playeragent.service.QQMusicLyricAccessibilityService
 import com.example.playeragent.ui.SonyPlayerUiState
-import com.example.playeragent.ui.PlayerLogAdapter
+import com.example.playeragent.ui.PlayerLogView
 import com.example.playeragent.ui.PlayerAgentNavigationView
 import com.example.playeragent.ui.PlayerAgentProductUiState
 import com.example.playeragent.ui.PlayerAgentUiInputs
 import com.example.playeragent.ui.PlayerAgentUiStateMapper
 import com.example.playeragent.ui.SafeRepairAction
 import com.example.playeragent.ui.SetupAction
-import androidx.recyclerview.widget.LinearLayoutManager
-import androidx.recyclerview.widget.RecyclerView
 import java.text.SimpleDateFormat
 import java.security.MessageDigest
 import java.util.Date
@@ -95,8 +93,7 @@ class MainActivity : Activity() {
     private lateinit var qrcCacheOverviewTextView: TextView
     private lateinit var maintenanceStatusTextView: TextView
     private lateinit var historyStatusTextView: TextView
-    private lateinit var logRecyclerView: RecyclerView
-    private lateinit var logAdapter: PlayerLogAdapter
+    @Volatile private var logRecyclerView: PlayerLogView? = null
     private lateinit var logSectionBody: LinearLayout
     private lateinit var buildTaskStatusTextView: TextView
     private lateinit var buildTaskBadgeTextView: TextView
@@ -284,6 +281,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        logRecyclerView = null
         qrcV2RebuildManager?.stop()
         qrcStaleCacheRebuildManager?.stop()
         artworkDiscoveryManager?.shutdown()
@@ -378,17 +376,12 @@ class MainActivity : Activity() {
             "导出日志" to ::exportLog,
             "清空日志" to ::clearLog
         )))
-        logAdapter = PlayerLogAdapter().apply {
-            replace(LogBuffer.getRecentLogs(PlayerLogAdapter.MAX_ROWS))
-        }
-        logRecyclerView = RecyclerView(this).apply {
+        val logView = PlayerLogView(this).apply {
             visibility = View.GONE
             background = roundedBackground(Color.rgb(24, 34, 48), dp(12))
-            layoutManager = LinearLayoutManager(this@MainActivity)
-            adapter = logAdapter
-            setHasFixedSize(true)
         }
-        views.logsHost.addView(logRecyclerView, LinearLayout.LayoutParams(
+        logRecyclerView = logView
+        views.logsHost.addView(logView, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(260)
         ))
 
@@ -2110,15 +2103,8 @@ class MainActivity : Activity() {
     }
 
     private fun toggleLogs() {
-        val show = logRecyclerView.visibility != View.VISIBLE
-        logRecyclerView.visibility = if (show) {
-            val logs = LogBuffer.getRecentLogs(PlayerLogAdapter.MAX_ROWS)
-            logAdapter.replace(logs)
-            if (logs.isNotEmpty()) logRecyclerView.scrollToPosition(logs.lastIndex)
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+        val view = logRecyclerView ?: return
+        view.visibility = if (view.visibility == View.VISIBLE) View.GONE else View.VISIBLE
     }
 
     private fun openNotificationAccessSettings() {
@@ -2219,7 +2205,6 @@ class MainActivity : Activity() {
 
     private fun clearLog() {
         LogBuffer.clear()
-        if (::logAdapter.isInitialized) logAdapter.replace(emptyList())
         appendLog("[PlayerAgent] Log cleared")
     }
 
@@ -2286,31 +2271,15 @@ class MainActivity : Activity() {
         if (storeInBuffer) {
             LogBuffer.append(message)
         }
-        if (!::logRecyclerView.isInitialized || !::logAdapter.isInitialized) {
-            android.util.Log.i("PlayerAgent", message)
-            return
-        }
-        if (logRecyclerView.visibility != View.VISIBLE) {
-            return
-        }
-        val logs = LogBuffer.getRecentLogs(PlayerLogAdapter.MAX_ROWS)
-        logAdapter.replace(logs)
-        logRecyclerView.post {
-            if (logs.isNotEmpty()) logRecyclerView.scrollToPosition(logs.lastIndex)
-        }
+        logRecyclerView?.requestRefresh()
     }
 
-    private fun appendPlayerAgentLog(message: String) {
-        runOnUiThread { appendLog("[PlayerAgent] $message") }
-    }
+    private fun appendPlayerAgentLog(message: String) = appendLog("[PlayerAgent] $message")
 
-    private fun appendThreadSafeLog(message: String) {
-        runOnUiThread { appendLog(message) }
-    }
+    private fun appendThreadSafeLog(message: String) = appendLog(message)
 
-    private fun appendThreadSafeLocalOnlyLog(message: String) {
-        runOnUiThread { appendLog(message, storeInBuffer = false) }
-    }
+    private fun appendThreadSafeLocalOnlyLog(message: String) =
+        appendLog(message, storeInBuffer = false)
 
     private fun dp(value: Int): Int {
         return (value * resources.displayMetrics.density).toInt()

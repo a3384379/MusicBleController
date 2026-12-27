@@ -7,6 +7,23 @@ import androidx.room.RawQuery
 import androidx.room.Update
 import androidx.sqlite.db.SupportSQLiteQuery
 
+private const val SESSION_ROWS = "SELECT " +
+    "s.sessionId AS sessionId, " +
+    "s.trackKey AS trackKey, " +
+    "COALESCE(t.title, '') AS title, " +
+    "COALESCE(t.artist, '') AS artist, " +
+    "COALESCE(t.album, '') AS album, " +
+    "t.artworkId AS artworkId, " +
+    "s.startedAt AS startedAt, " +
+    "s.endedAt AS endedAt, " +
+    "s.listenedMs AS listenedMs, " +
+    "s.durationMs AS durationMs, " +
+    "s.completed AS completed, " +
+    "s.skipped AS skipped, " +
+    "s.countedPlay AS countedPlay " +
+    "FROM play_sessions s " +
+    "LEFT JOIN tracks t ON s.trackKey = t.trackKey "
+
 @Dao
 interface PlaySessionDao {
     @Insert
@@ -18,46 +35,17 @@ interface PlaySessionDao {
     @Query("SELECT * FROM play_sessions WHERE sessionId = :sessionId LIMIT 1")
     fun getSession(sessionId: Long): PlaySessionEntity?
 
-    @Query(
-        "SELECT " +
-            "s.sessionId AS sessionId, " +
-            "s.trackKey AS trackKey, " +
-            "COALESCE(t.title, '') AS title, " +
-            "COALESCE(t.artist, '') AS artist, " +
-            "COALESCE(t.album, '') AS album, " +
-            "t.artworkId AS artworkId, " +
-            "s.startedAt AS startedAt, " +
-            "s.endedAt AS endedAt, " +
-            "s.listenedMs AS listenedMs, " +
-            "s.durationMs AS durationMs, " +
-            "s.completed AS completed, " +
-            "s.skipped AS skipped, " +
-            "s.countedPlay AS countedPlay " +
-            "FROM play_sessions s " +
-            "LEFT JOIN tracks t ON s.trackKey = t.trackKey " +
-            "WHERE (:beforeSessionId IS NULL OR s.sessionId < :beforeSessionId) " +
+    @Query(SESSION_ROWS + "ORDER BY s.sessionId DESC LIMIT :limit")
+    fun getLatestSessions(limit: Int): List<HistorySessionRow>
+
+    @Query(SESSION_ROWS +
+            "WHERE s.sessionId < :beforeSessionId " +
             "ORDER BY s.sessionId DESC " +
             "LIMIT :limit"
     )
-    fun getRecentSessions(beforeSessionId: Long?, limit: Int): List<HistorySessionRow>
+    fun getRecentSessions(beforeSessionId: Long, limit: Int): List<HistorySessionRow>
 
-    @Query(
-        "SELECT " +
-            "s.sessionId AS sessionId, " +
-            "s.trackKey AS trackKey, " +
-            "COALESCE(t.title, '') AS title, " +
-            "COALESCE(t.artist, '') AS artist, " +
-            "COALESCE(t.album, '') AS album, " +
-            "t.artworkId AS artworkId, " +
-            "s.startedAt AS startedAt, " +
-            "s.endedAt AS endedAt, " +
-            "s.listenedMs AS listenedMs, " +
-            "s.durationMs AS durationMs, " +
-            "s.completed AS completed, " +
-            "s.skipped AS skipped, " +
-            "s.countedPlay AS countedPlay " +
-            "FROM play_sessions s " +
-            "LEFT JOIN tracks t ON s.trackKey = t.trackKey " +
+    @Query(SESSION_ROWS +
             "WHERE s.sessionId > :afterSessionId " +
             "ORDER BY s.sessionId ASC " +
             "LIMIT :limit"

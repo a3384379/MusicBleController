@@ -26,7 +26,7 @@ class PlaybackStateAutoPushManager(
         executor = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "PlaybackStateAutoPushThread")
         }.also { scheduledExecutor ->
-            scheduledExecutor.scheduleAtFixedRate(
+            scheduledExecutor.scheduleWithFixedDelay(
                 {
                     pushIfChanged()
                 },

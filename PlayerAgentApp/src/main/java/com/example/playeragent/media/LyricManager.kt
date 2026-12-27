@@ -829,67 +829,64 @@ class LyricManager(
         )
         lyricExecutor.execute {
             val startedAt = System.currentTimeMillis()
-            MaintenanceGuard.onCurrentTrackParseStart(
+            val permit = MaintenanceGuard.onCurrentTrackParseStart(
                 request.trackId.ifBlank { request.key },
                 logger
             )
-            val result = loadLyricFastPath(request)
-            synchronized(this) {
-                val costMs = System.currentTimeMillis() - startedAt
-                if (activeSongKey == request.key && request.taskId == activeLyricsTaskId) {
-                    applyLoadedLyricLocked(request, result)
-                    MaintenanceGuard.onCurrentTrackParseEnd(
-                        request.trackId.ifBlank { request.key },
-                        result.lineCount > 0,
-                        logger
-                    )
-                    if (result.lineCount > 0) {
+            var ready = false
+            try {
+                val result = loadLyricFastPath(request)
+                synchronized(this) {
+                    val costMs = System.currentTimeMillis() - startedAt
+                    if (activeSongKey == request.key && request.taskId == activeLyricsTaskId) {
+                        applyLoadedLyricLocked(request, result)
+                        ready = result.lineCount > 0
+                        if (result.lineCount > 0) {
+                            logger(
+                                "[LyricAsync] success songKey=${request.key} " +
+                                    "lines=${result.lineCount} costMs=$costMs"
+                            )
+                        } else {
+                            logger(
+                                "[LyricAsync] failed songKey=${request.key} " +
+                                    "costMs=$costMs"
+                            )
+                        }
                         logger(
-                            "[LyricAsync] success songKey=${request.key} " +
-                                "lines=${result.lineCount} costMs=$costMs"
+                            "[Lyric] async load done title=${request.title} " +
+                                "source=${result.source} lines=${result.lineCount} costMs=$costMs"
                         )
+                        if (result.lineCount > 0) {
+                            trace(
+                                request.traceId,
+                                "ready",
+                                "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
+                                    "loadCostMs=$costMs source=${result.source} lines=${result.lineCount}"
+                            )
+                        } else {
+                            trace(
+                                request.traceId,
+                                "failed",
+                                "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
+                                    "loadCostMs=$costMs reason=${result.failureReason} retryable=${result.retryable}"
+                            )
+                        }
                     } else {
+
                         logger(
-                            "[LyricAsync] failed songKey=${request.key} " +
-                                "costMs=$costMs"
+                            "[LyricAsync] stale result discarded songKey=${request.key}"
                         )
+                        logger(
+                            "[LyricsTask] cancel oldTrack=${request.key} " +
+                                "newTrack=${activeSongKey.orEmpty()}"
+                        )
+                        logger("[Lyric] async load discarded title=${request.title}")
                     }
-                    logger(
-                        "[Lyric] async load done title=${request.title} " +
-                            "source=${result.source} lines=${result.lineCount} costMs=$costMs"
-                    )
-                    if (result.lineCount > 0) {
-                        trace(
-                            request.traceId,
-                            "ready",
-                            "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
-                                "loadCostMs=$costMs source=${result.source} lines=${result.lineCount}"
-                        )
-                    } else {
-                        trace(
-                            request.traceId,
-                            "failed",
-                            "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
-                                "loadCostMs=$costMs reason=${result.failureReason} retryable=${result.retryable}"
-                        )
-                    }
-                } else {
-                    MaintenanceGuard.onCurrentTrackParseEnd(
-                        request.trackId.ifBlank { request.key },
-                        false,
-                        logger
-                    )
-                    logger(
-                        "[LyricAsync] stale result discarded songKey=${request.key}"
-                    )
-                    logger(
-                        "[LyricsTask] cancel oldTrack=${request.key} " +
-                            "newTrack=${activeSongKey.orEmpty()}"
-                    )
-                    logger("[Lyric] async load discarded title=${request.title}")
+                    loadingSongKey = null
+                    startNextLyricLoadLocked()
                 }
-                loadingSongKey = null
-                startNextLyricLoadLocked()
+            } finally {
+                MaintenanceGuard.onCurrentTrackParseEnd(permit, ready, logger)
             }
         }
     }
@@ -918,67 +915,64 @@ class LyricManager(
         )
         foregroundLyricExecutor.execute {
             val startedAt = System.currentTimeMillis()
-            MaintenanceGuard.onCurrentTrackParseStart(
+            val permit = MaintenanceGuard.onCurrentTrackParseStart(
                 request.trackId.ifBlank { request.key },
                 logger
             )
-            val result = loadLyricFastPath(request)
-            synchronized(this) {
-                val costMs = System.currentTimeMillis() - startedAt
-                if (activeSongKey == request.key && request.taskId == activeLyricsTaskId) {
-                    applyLoadedLyricLocked(request, result)
-                    MaintenanceGuard.onCurrentTrackParseEnd(
-                        request.trackId.ifBlank { request.key },
-                        result.lineCount > 0,
-                        logger
-                    )
-                    if (result.lineCount > 0) {
+            var ready = false
+            try {
+                val result = loadLyricFastPath(request)
+                synchronized(this) {
+                    val costMs = System.currentTimeMillis() - startedAt
+                    if (activeSongKey == request.key && request.taskId == activeLyricsTaskId) {
+                        applyLoadedLyricLocked(request, result)
+                        ready = result.lineCount > 0
+                        if (result.lineCount > 0) {
+                            logger(
+                                "[LyricAsync] foreground success songKey=${request.key} " +
+                                    "lines=${result.lineCount} costMs=$costMs"
+                            )
+                        } else {
+                            logger(
+                                "[LyricAsync] foreground failed songKey=${request.key} " +
+                                    "costMs=$costMs"
+                            )
+                        }
                         logger(
-                            "[LyricAsync] foreground success songKey=${request.key} " +
-                                "lines=${result.lineCount} costMs=$costMs"
+                            "[Lyric] foreground load done title=${request.title} " +
+                                "source=${result.source} lines=${result.lineCount} costMs=$costMs"
                         )
+                        if (result.lineCount > 0) {
+                            trace(
+                                request.traceId,
+                                "ready",
+                                "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
+                                    "loadCostMs=$costMs source=${result.source} lines=${result.lineCount}"
+                            )
+                        } else {
+                            trace(
+                                request.traceId,
+                                "failed",
+                                "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
+                                    "loadCostMs=$costMs reason=${result.failureReason} retryable=${result.retryable}"
+                            )
+                        }
                     } else {
+
                         logger(
-                            "[LyricAsync] foreground failed songKey=${request.key} " +
-                                "costMs=$costMs"
+                            "[LyricAsync] foreground stale result discarded songKey=${request.key}"
+                        )
+                        logger(
+                            "[LyricsTask] cancel oldTrack=${request.key} " +
+                                "newTrack=${activeSongKey.orEmpty()}"
                         )
                     }
-                    logger(
-                        "[Lyric] foreground load done title=${request.title} " +
-                            "source=${result.source} lines=${result.lineCount} costMs=$costMs"
-                    )
-                    if (result.lineCount > 0) {
-                        trace(
-                            request.traceId,
-                            "ready",
-                            "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
-                                "loadCostMs=$costMs source=${result.source} lines=${result.lineCount}"
-                        )
-                    } else {
-                        trace(
-                            request.traceId,
-                            "failed",
-                            "totalCostMs=${System.currentTimeMillis() - request.trackChangedAtMs} " +
-                                "loadCostMs=$costMs reason=${result.failureReason} retryable=${result.retryable}"
-                        )
+                    if (foregroundLoadingSongKey == request.key) {
+                        foregroundLoadingSongKey = null
                     }
-                } else {
-                    MaintenanceGuard.onCurrentTrackParseEnd(
-                        request.trackId.ifBlank { request.key },
-                        false,
-                        logger
-                    )
-                    logger(
-                        "[LyricAsync] foreground stale result discarded songKey=${request.key}"
-                    )
-                    logger(
-                        "[LyricsTask] cancel oldTrack=${request.key} " +
-                            "newTrack=${activeSongKey.orEmpty()}"
-                    )
                 }
-                if (foregroundLoadingSongKey == request.key) {
-                    foregroundLoadingSongKey = null
-                }
+            } finally {
+                MaintenanceGuard.onCurrentTrackParseEnd(permit, ready, logger)
             }
         }
     }

@@ -4,6 +4,7 @@ import android.content.Context
 import com.example.controllerapp.model.LyricLine
 import com.example.controllerapp.model.LyricWord
 import com.example.controllerapp.model.PlaybackState
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -16,11 +17,14 @@ data class RestoredNowPlayingSnapshot(
     val artworkId: String
 )
 
-class NowPlayingSnapshotStore(context: Context) {
+class NowPlayingSnapshotStore(
+    context: Context,
+    private val io: CoroutineDispatcher = Dispatchers.IO
+) {
     private val file = File(context.filesDir, "LastNowPlayingSnapshot-v1.json")
 
     suspend fun load(nowMs: Long = System.currentTimeMillis()): RestoredNowPlayingSnapshot? =
-        withContext(Dispatchers.IO) {
+        withContext(io) {
             val value = runCatching { JSONObject(file.readText()) }.getOrNull()
                 ?: return@withContext null
             val savedAt = value.optLong("savedAt")
@@ -84,7 +88,7 @@ class NowPlayingSnapshotStore(context: Context) {
         playback: PlaybackState,
         lines: List<LyricLine>,
         artworkId: String
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(io) {
         if (playback.trackId.isBlank() || playback.title.isBlank() || playback.title == "-") {
             return@withContext
         }
@@ -129,15 +133,17 @@ class NowPlayingSnapshotStore(context: Context) {
                 }
             )
         val temp = File(file.parentFile, "${file.name}.tmp")
-        temp.writeText(value.toString())
-        if (!temp.renameTo(file)) {
-            file.delete()
-            temp.renameTo(file)
+        // The previous snapshot must survive a failed replacement.
+        try {
+            temp.writeText(value.toString())
+            if (!temp.renameTo(file)) throw java.io.IOException("snapshot rename failed")
+        } finally {
+            if (temp.exists()) temp.delete()
         }
     }
 
-    suspend fun clear() = withContext(Dispatchers.IO) {
-        file.delete()
+    suspend fun clear() = withContext(io) {
+        if (file.exists() && !file.delete()) throw java.io.IOException("snapshot clear failed")
     }
 
     companion object {

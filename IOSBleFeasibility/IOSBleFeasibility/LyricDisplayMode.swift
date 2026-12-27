@@ -52,6 +52,10 @@ extension String {
     }
 }
 
+private let secondaryPlaceholderValues: Set<String> = [
+    "--", "---", "null", "nil", "none", "暂无", "暂无翻译", "暂无罗马音"
+]
+
 func sanitizedSecondaryText(_ value: String?) -> String? {
     guard let value else { return nil }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -59,17 +63,7 @@ func sanitizedSecondaryText(_ value: String?) -> String? {
     if trimmed.allSatisfy({ $0 == "/" }) {
         return nil
     }
-    let placeholderValues: Set<String> = [
-        "--",
-        "---",
-        "null",
-        "nil",
-        "none",
-        "暂无",
-        "暂无翻译",
-        "暂无罗马音"
-    ]
-    if placeholderValues.contains(trimmed.lowercased()) {
+    if secondaryPlaceholderValues.contains(trimmed.lowercased()) {
         return nil
     }
     return trimmed

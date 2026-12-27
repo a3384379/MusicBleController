@@ -21,7 +21,7 @@ class PlaybackStateSyncManager(
         executor = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "PlaybackStateSyncThread")
         }.also { scheduledExecutor ->
-            scheduledExecutor.scheduleAtFixedRate(
+            scheduledExecutor.scheduleWithFixedDelay(
                 {
                     pushPlaybackState()
                 },

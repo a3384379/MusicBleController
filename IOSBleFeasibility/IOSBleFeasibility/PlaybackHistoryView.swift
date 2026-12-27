@@ -29,6 +29,8 @@ struct PlaybackHistoryView: View {
     @State private var query = ""
     @State private var range: PlaybackHistoryRange = .week
 
+    @State private var groupedSessions: [(title: String, sessions: [PlaybackHistorySession])] = []
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -69,6 +71,12 @@ struct PlaybackHistoryView: View {
                 bleManager.loadCachedPlaybackHistory()
                 syncIfIdle()
             }
+            .onReceive(bleManager.$playbackHistorySessions) { rebuildGroups($0) }
+            .onChange(of: query) { rebuildGroups(bleManager.playbackHistorySessions) }
+            .onChange(of: range) { rebuildGroups(bleManager.playbackHistorySessions) }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
+                rebuildGroups(bleManager.playbackHistorySessions)
+            }
             .searchable(text: $query, prompt: "搜索歌曲、歌手或专辑")
         }
         .preferredColorScheme(.dark)
@@ -91,7 +99,7 @@ struct PlaybackHistoryView: View {
                     .listRowBackground(Color.clear)
             }
 
-            if filteredSessions.isEmpty {
+            if groupedSessions.isEmpty {
                 ContentUnavailableView(
                     query.isEmpty ? "暂无播放历史" : "未找到播放记录",
                     systemImage: "music.note.list",
@@ -109,7 +117,7 @@ struct PlaybackHistoryView: View {
                             PlaybackHistoryRow(session: session)
                                 .listRowBackground(PlayerDesignTokens.surface1)
                                 .onAppear {
-                                    if session.sessionId == filteredSessions.last?.sessionId,
+                                    if session.sessionId == groupedSessions.last?.sessions.last?.sessionId,
                                        !bleManager.isPlaybackHistorySyncing {
                                         bleManager.loadMorePlaybackHistory()
                                     }
@@ -124,18 +132,16 @@ struct PlaybackHistoryView: View {
         .refreshable { syncIfIdle() }
     }
 
-    private var filteredSessions: [PlaybackHistorySession] {
+    private func rebuildGroups(_ sessions: [PlaybackHistorySession]) {
+        let lowerBound = range.lowerBoundMs()
         let normalized = query.trimmingCharacters(in: .whitespacesAndNewlines)
             .localizedLowercase
-        return bleManager.playbackHistorySessions.filter { session in
-            range.contains(timestampMs: session.startedAt) && (
+        let filteredSessions = sessions.filter { session in
+            session.startedAt >= lowerBound && (
                 normalized.isEmpty || [session.title, session.artist, session.album]
                     .contains { $0.localizedLowercase.contains(normalized) }
             )
         }
-    }
-
-    private var groupedSessions: [(title: String, sessions: [PlaybackHistorySession])] {
         var result: [(String, [PlaybackHistorySession])] = []
         for session in filteredSessions {
             let title = PlaybackHistoryFormat.dayTitle(session.startedAt)
@@ -145,12 +151,12 @@ struct PlaybackHistoryView: View {
                 result.append((title, [session]))
             }
         }
-        return result
+        groupedSessions = result
     }
 
     private func syncIfIdle() {
         guard !bleManager.isPlaybackHistorySyncing else { return }
-        bleManager.syncPlaybackHistory()
+        bleManager.syncPlaybackHistory(previewFirst: true)
     }
 }
 
@@ -170,19 +176,18 @@ private enum PlaybackHistoryRange: String, CaseIterable, Identifiable {
         }
     }
 
-    func contains(timestampMs: Int64, now: Date = Date()) -> Bool {
-        guard self != .all else { return true }
+    func lowerBoundMs(now: Date = Date()) -> Int64 {
         let calendar = Calendar.current
         let days: Int
         switch self {
         case .today: days = 0
         case .week: days = 6
         case .month: days = 29
-        case .all: return true
+        case .all: return .min
         }
         let startOfToday = calendar.startOfDay(for: now)
         let lowerBound = calendar.date(byAdding: .day, value: -days, to: startOfToday) ?? startOfToday
-        return Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1_000) >= lowerBound
+        return Int64(lowerBound.timeIntervalSince1970 * 1_000)
     }
 }
 

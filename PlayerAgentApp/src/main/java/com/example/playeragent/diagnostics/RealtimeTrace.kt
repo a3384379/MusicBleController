@@ -27,7 +27,9 @@ data class RealtimeTraceEvent(
     val lineIndex: Int? = null,
     val wordTimingStatus: String? = null,
     val cacheSource: String? = null,
-    val failureReason: String? = null
+    val failureReason: String? = null,
+    val gattCallUs: Long? = null,
+    val monitorWaitUs: Long? = null
 ) {
     fun logLine(): String {
         val fields = listOf(
@@ -52,7 +54,9 @@ data class RealtimeTraceEvent(
             "lineIndex" to lineIndex?.toString(),
             "wordTimingStatus" to wordTimingStatus,
             "cacheSource" to cacheSource,
-            "failureReason" to failureReason
+            "failureReason" to failureReason,
+            "gattCallUs" to gattCallUs?.toString(),
+            "monitorWaitUs" to monitorWaitUs?.toString()
         )
         return "[RealtimeTrace] " + fields
             .filter { (_, value) -> value != null }
@@ -103,7 +107,9 @@ class RealtimeTraceBuffer(
         lineIndex: Int? = null,
         wordTimingStatus: String? = null,
         cacheSource: String? = null,
-        failureReason: String? = null
+        failureReason: String? = null,
+        gattCallUs: Long? = null,
+        monitorWaitUs: Long? = null
     ): RealtimeTraceEvent {
         val sampled = monoMs ?: clock()
         val stableMonoMs = maxOf(sampled, lastMonoMs)
@@ -131,7 +137,9 @@ class RealtimeTraceBuffer(
             lineIndex = lineIndex,
             wordTimingStatus = wordTimingStatus,
             cacheSource = cacheSource,
-            failureReason = failureReason
+            failureReason = failureReason,
+            gattCallUs = gattCallUs,
+            monitorWaitUs = monitorWaitUs
         )
         storage[nextIndex] = event
         nextIndex = (nextIndex + 1) % capacity
@@ -193,7 +201,9 @@ object RealtimeTrace {
         lineIndex: Int? = null,
         wordTimingStatus: String? = null,
         cacheSource: String? = null,
-        failureReason: String? = null
+        failureReason: String? = null,
+        gattCallUs: Long? = null,
+        monitorWaitUs: Long? = null
     ): RealtimeTraceEvent? {
         if (!enabled) return null
         val event = buffer.append(
@@ -217,7 +227,9 @@ object RealtimeTrace {
             lineIndex = lineIndex,
             wordTimingStatus = wordTimingStatus,
             cacheSource = cacheSource,
-            failureReason = failureReason
+            failureReason = failureReason,
+            gattCallUs = gattCallUs,
+            monitorWaitUs = monitorWaitUs
         )
         logExecutor.execute { sink.get().invoke(event.logLine()) }
         return event

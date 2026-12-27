@@ -3,6 +3,43 @@ package com.example.controllerapp.protocol
 import com.example.controllerapp.model.LyricLine
 
 object LyricTimeline {
+    /** Built once for an immutable full document or window. Keep the
+     * linear semantics for unsorted timestamps and duplicate server IDs. */
+    internal class LineIndex(private val lines: List<LyricLine>) {
+        private val ordered: Boolean
+        private val byId: Map<Int,Int>?
+        private val firstId = lines.firstOrNull()?.index ?: 0
+
+        init {
+            var sorted = true
+            var dense = true
+            for (i in lines.indices) {
+                if (i > 0 && lines[i].timeMs < lines[i-1].timeMs) sorted = false
+                if (lines[i].index != firstId + i) dense = false
+            }
+            ordered = sorted
+            byId = if (dense) null else buildMap {
+                for (i in lines.indices.reversed()) put(lines[i].index, i)
+            }
+        }
+
+        fun position(positionMs: Long, serverLineIndex: Int = -1): Int {
+            if (lines.isEmpty()) return -1
+            val candidate = if (byId == null) serverLineIndex - firstId else byId[serverLineIndex] ?: -1
+            if (candidate in lines.indices &&
+                lines[candidate].timeMs <= positionMs + SERVER_LEAD_TOLERANCE_MS
+            ) return candidate
+            if (!ordered) return lines.indexOfLast { it.timeMs <= positionMs }.coerceAtLeast(0)
+            var low = 0
+            var high = lines.size
+            while (low < high) {
+                val mid = (low + high) ushr 1
+                if (lines[mid].timeMs <= positionMs) low = mid + 1 else high = mid
+            }
+            return (low - 1).coerceAtLeast(0)
+        }
+    }
+
     fun currentLinePosition(
         lines: List<LyricLine>,
         positionMs: Long,
@@ -35,66 +72,55 @@ object LyricTimeline {
      * characters avoids the old whole-word jump while preserving spaces and punctuation from
      * [LyricLine.text]. Lines without word timing gracefully fall back to their line duration.
      */
-    fun characterProgresses(line: LyricLine, positionMs: Long): FloatArray {
-        if (line.text.isEmpty()) return FloatArray(0)
-        if (line.words.isEmpty()) {
-            return distributedCharacterProgress(line.text.length, lineProgress(line, positionMs))
-        }
+    fun characterProgresses(line: LyricLine, positionMs: Long): FloatArray =
+        HighlightLayout(line).progresses(positionMs)
 
-        val resolvedWordStarts = line.words.map { word ->
-            resolveWordStartMs(line, word.startMs)
-        }
-        if (resolvedWordStarts.any { it == null }) {
-            return distributedCharacterProgress(line.text.length, lineProgress(line, positionMs))
-        }
-        val wordStarts = resolvedWordStarts.filterNotNull()
+    internal class HighlightLayout(private val line: LyricLine) {
+        private class Span(val from: Int, val until: Int, val startMs: Long, val durationMs: Long)
 
-        val result = FloatArray(line.text.length)
-        var searchFrom = 0
-        var mappedWords = 0
-        var previousEnd = 0
-        var previousProgress = 0f
+        private val spans = prepare()
 
-        line.words.forEachIndexed { index, word ->
-            if (word.text.isEmpty() || searchFrom >= line.text.length) return@forEachIndexed
-            val wordStart = line.text.indexOf(word.text, startIndex = searchFrom)
-            if (wordStart < 0) return@forEachIndexed
-            val wordEnd = (wordStart + word.text.length).coerceAtMost(line.text.length)
-            val durationMs = effectiveWordDurationMs(line, index, wordStarts)
-            val wordProgress = (
-                (positionMs - wordStarts[index]).toFloat() / durationMs.toFloat()
-            ).coerceIn(0f, 1f)
-
-            val separatorProgress = if (mappedWords == 0) wordProgress else previousProgress
-            for (characterIndex in previousEnd until wordStart) {
-                result[characterIndex] = separatorProgress
+        private fun prepare(): List<Span> {
+            if (line.text.isEmpty() || line.words.isEmpty()) return emptyList()
+            val starts = LongArray(line.words.size) { index ->
+                resolveWordStartMs(line, line.words[index].startMs) ?: return emptyList()
             }
-            val characterSweep = wordProgress * (wordEnd - wordStart)
-            for (characterIndex in wordStart until wordEnd) {
-                result[characterIndex] = (
-                    characterSweep - (characterIndex - wordStart)
-                ).coerceIn(0f, 1f)
+            val mapped = ArrayList<Span>(starts.size)
+            var cursor = 0
+            line.words.forEachIndexed { index, word ->
+                if (word.text.isEmpty() || cursor >= line.text.length) return@forEachIndexed
+                val start = line.text.indexOf(word.text, startIndex = cursor)
+                if (start < 0) return@forEachIndexed
+                cursor = start + word.text.length
+                mapped.add(Span(start, cursor, starts[index], effectiveWordDurationMs(line, index, starts)))
             }
-
-            mappedWords += 1
-            previousEnd = wordEnd
-            previousProgress = wordProgress
-            searchFrom = wordEnd
+            return mapped
         }
 
-        if (mappedWords == 0) {
-            return distributedCharacterProgress(line.text.length, lineProgress(line, positionMs))
+        fun progresses(positionMs: Long): FloatArray {
+            if (spans.isEmpty()) return distributedCharacterProgress(line.text.length, lineProgress(line, positionMs))
+            val result = FloatArray(line.text.length)
+            var cursor = 0
+            var previous = 0f
+            for (index in spans.indices) {
+                val span = spans[index]
+                val progress = ((positionMs - span.startMs).toFloat() / span.durationMs.toFloat()).coerceIn(0f, 1f)
+                val separatorProgress = if (index == 0) progress else previous
+                for (i in cursor until span.from) result[i] = separatorProgress
+                val sweep = progress * (span.until - span.from)
+                for (i in span.from until span.until) result[i] = (sweep - (i - span.from)).coerceIn(0f, 1f)
+                cursor = span.until
+                previous = progress
+            }
+            for (i in cursor until result.size) result[i] = previous
+            return result
         }
-        for (characterIndex in previousEnd until line.text.length) {
-            result[characterIndex] = previousProgress
-        }
-        return result
     }
 
     private fun effectiveWordDurationMs(
         line: LyricLine,
         wordPosition: Int,
-        wordStarts: List<Long>
+        wordStarts: LongArray
     ): Long {
         val word = line.words[wordPosition]
         if (word.durationMs > 0L) return word.durationMs

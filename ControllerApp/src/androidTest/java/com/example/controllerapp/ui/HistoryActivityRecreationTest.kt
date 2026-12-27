@@ -14,6 +14,7 @@ import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.controllerapp.ControllerApplication
 import com.example.controllerapp.MainActivity
+import com.example.controllerapp.model.ConnectionPhase
 import com.example.controllerapp.data.HistoryCursorEntity
 import com.example.controllerapp.data.PlaybackHistoryEntity
 import kotlinx.coroutines.delay
@@ -51,6 +52,66 @@ class HistoryActivityRecreationTest {
 
     @get:Rule
     val rules: RuleChain = RuleChain.outerRule(permissions).around(compose)
+
+    @Test
+    fun clockHasOneOwnerAcrossNavigationAndRecreation() {
+        val repository = ApplicationProvider.getApplicationContext<ControllerApplication>().repository
+        val model = compose.runOnIdle {
+            androidx.lifecycle.ViewModelProvider(compose.activity)[com.example.controllerapp.ControllerViewModel::class.java]
+        }
+        fun expectClock(expected: Int) {
+            compose.waitUntil(5_000) {
+                model.positionConsumers == expected && model.activePositionTimers == expected
+            }
+        }
+        fun publish(position: Long) {
+            val packet = org.json.JSONObject().put("type", "playbackState").put("playing", true)
+                .put("position", position).put("duration", 180000).toString()
+            repository.handleNotification(packet.toByteArray())
+            compose.waitUntil(5_000) { model.playback.value.positionMs == position }
+        }
+        try {
+            // Cancel the real scan before the synthetic connection. Its fallback scan
+            // otherwise correctly invalidates notifications halfway through a recreation.
+            compose.runOnIdle { repository.stopConnection() }
+            compose.waitUntil(5000) { model.connection.value.lastReconnectReason == "manual stop" }
+            repository.attachTransport { true }
+            repository.onTransportReady("Sony", "00:11:22:33:44:55", 247)
+            publish(1000)
+            expectClock(1)
+            for ((index, label) in listOf("播放历史", "设置").withIndex()) {
+                compose.onNodeWithContentDescription("打开菜单").performClick()
+                compose.onNodeWithText(label).performClick()
+                expectClock(0)
+                compose.activityRule.scenario.recreate()
+                compose.waitForIdle()
+                publish(2000L + index)
+                expectClock(0)
+                compose.onNodeWithContentDescription("返回").performClick()
+                expectClock(1)
+            }
+            compose.onNodeWithTag("compact_lyrics").performClick()
+            compose.onNodeWithText("跟随中").assertIsDisplayed()
+            compose.activityRule.scenario.recreate()
+            compose.waitForIdle()
+            expectClock(1)
+            repository.updateConnectionPhase(ConnectionPhase.DISCONNECTED)
+            compose.waitUntil(5_000) {
+                model.positionConsumers == 1 && model.activePositionTimers == 0 &&
+                    model.displayedPositionMs.value == model.playback.value.positionMs
+            }
+            val frozen = model.displayedPositionMs.value
+            repository.onTransportReady("Sony", "00:11:22:33:44:55", 247)
+            compose.waitForIdle()
+            org.junit.Assert.assertEquals(0, model.activePositionTimers)
+            org.junit.Assert.assertEquals(frozen, model.displayedPositionMs.value)
+            publish(20_000)
+            expectClock(1)
+        } finally {
+            repository.updateConnectionPhase(ConnectionPhase.DISCONNECTED)
+            repository.attachTransport(null)
+        }
+    }
 
     @Test
     fun recreationRetainsOlderReadingAnchorAndReturnsToRecent() {

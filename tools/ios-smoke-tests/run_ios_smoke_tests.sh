@@ -162,7 +162,7 @@ for raw in list_path.read_text(encoding="utf-8", errors="replace").splitlines():
     left = raw[:match.start()].strip()
     right = raw[match.end():].strip()
     state = right.split("  ")[0].strip() if right else ""
-    if "iPhone" not in raw or ("available" not in state and "connected" not in state):
+    if "iPhone" not in raw or state.lower().split(" ", 1)[0] not in {"available", "connected"}:
         continue
     name = left.split("  ")[0].strip() or "iPhone"
     model = right.split("   ")[-1].strip() if right else ""

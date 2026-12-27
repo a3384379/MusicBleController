@@ -33,6 +33,7 @@ class CurrentWordPushEngine(
     private val lock = Any()
     private var lastPushedKey: String = ""
     private var lastPushElapsedMs: Long = 0L
+    private var lastPushWasReconnect = false
     private var pushCount: Long = 0L
     private var skipCount: Long = 0L
     private var intervalTotalMs: Long = 0L
@@ -126,6 +127,13 @@ class CurrentWordPushEngine(
             val now = elapsedRealtime()
             if (state.trackGeneration != lastObservedGeneration) {
                 prepareGenerationLocked(state.trackGeneration)
+            }
+            // A forced push broadcasts to all subscribed controllers.
+            if (force && reason == "reconnect_sync" && lastPushWasReconnect &&
+                key == lastPushedKey && now - lastPushElapsedMs in 0L..50L
+            ) {
+                recordSkipLocked("shared reconnect baseline", now, state, key)
+                return null
             }
             if (!force && key == lastPushedKey) {
                 recordSkipLocked("same word", now, state, key)
@@ -272,6 +280,7 @@ class CurrentWordPushEngine(
                 intervalTotalMs += (now - lastPushElapsedMs).coerceAtLeast(0L)
                 intervalCount += 1
             }
+            lastPushWasReconnect = reason == "reconnect_sync"
             lastPushElapsedMs = now
             lastPushedKey = key
             lastPushedPositionMs = state.positionMs

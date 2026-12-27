@@ -9,14 +9,26 @@ import androidx.lifecycle.viewModelScope
 import com.example.controllerapp.model.AppExperienceMode
 import com.example.controllerapp.model.ArtworkQuality
 import com.example.controllerapp.model.LyricDisplayMode
+import com.example.controllerapp.model.LyricsState
+import kotlinx.coroutines.flow.Flow
 import com.example.controllerapp.model.PlaybackPerformanceMode
 import com.example.controllerapp.media.PlaybackClockPolicy
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.map
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
+
+internal fun Flow<LyricsState>.readerUpdates(): Flow<LyricsState> =
+    map { it.forReading() }.distinctUntilChanged()
 
 class ControllerViewModel(application: Application) : AndroidViewModel(application) {
     private val controllerApplication = application as ControllerApplication
@@ -26,6 +38,7 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
     val connection = repository.connection
     val playback = repository.playback
     val lyrics = repository.lyrics
+    internal val readerLyrics = lyrics.readerUpdates()
     val artwork = repository.artwork
     val diagnostics = repository.diagnostics
     val history = repository.history
@@ -33,45 +46,64 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
 
     private val _displayedPositionMs = MutableStateFlow(0L)
     val displayedPositionMs: StateFlow<Long> = _displayedPositionMs.asStateFlow()
+    internal var activePositionTimers = 0
+        private set
+    internal val positionConsumers get() = _displayedPositionMs.subscriptionCount.value
     private val uiVisible = MutableStateFlow(false)
     private val _reduceAnimations = MutableStateFlow(false)
     val reduceAnimations: StateFlow<Boolean> = _reduceAnimations.asStateFlow()
 
+    private val powerSave = MutableStateFlow(false)
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            powerSave.value = isPowerSaveMode()
+            refreshPowerPolicy()
+        }
+    }
+
     init {
         viewModelScope.launch {
-            while (true) {
-                if (!uiVisible.value) {
-                    uiVisible.first { it }
-                    continue
+            combine(uiVisible, _displayedPositionMs.subscriptionCount,
+                playback.map { it.isPlaying }.distinctUntilChanged(),
+                settings.map { it.performanceMode }.distinctUntilChanged(), powerSave
+            ) { visible, consumers, playing, mode, saving ->
+                PlaybackClockPolicy.refreshIntervalMs(visible && consumers > 0, playing, mode, saving)
+            }.distinctUntilChanged().collectLatest { interval ->
+                if (interval != null) {
+                    activePositionTimers++
+                    try {
+                        PlaybackClockPolicy.tick(interval) {
+                            _displayedPositionMs.value = repository.displayedPositionMs()
+                        }
+                    } finally { activePositionTimers-- }
                 }
-                val state = playback.value
-                refreshPowerPolicy()
-                _displayedPositionMs.value = repository.displayedPositionMs()
-                if (!state.isPlaying) {
-                    playback.first { next ->
-                        next.isPlaying ||
-                            next.trackId != state.trackId ||
-                            next.positionMs != state.positionMs
-                    }
-                    continue
-                }
-                val interval = PlaybackClockPolicy.refreshIntervalMs(
-                    uiVisible = true,
-                    isPlaying = true,
-                    performanceMode = settings.value.performanceMode,
-                    systemPowerSaveMode = isPowerSaveMode()
-                ) ?: continue
-                delay(interval)
+            }
+        }
+        // Calibrate paused seeks, track changes and newly attached screens without a timer.
+        viewModelScope.launch {
+            combine(uiVisible, _displayedPositionMs.subscriptionCount, playback) { visible, count, item ->
+                if (!visible || count == 0) null else Triple(item.trackId, item.isPlaying,
+                    if (item.isPlaying) null else item.positionMs)
+            }.distinctUntilChanged().collect { anchor ->
+                if (anchor != null) _displayedPositionMs.value = repository.displayedPositionMs()
             }
         }
     }
 
     fun setUiVisible(visible: Boolean) {
-        uiVisible.value = visible
+        if (visible == uiVisible.value) return
         if (visible) {
+            ContextCompat.registerReceiver(controllerApplication, powerReceiver,
+                IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED), ContextCompat.RECEIVER_NOT_EXPORTED)
+            powerSave.value = isPowerSaveMode()
             refreshPowerPolicy()
-            _displayedPositionMs.value = repository.displayedPositionMs()
-        }
+        } else controllerApplication.unregisterReceiver(powerReceiver)
+        uiVisible.value = visible
+    }
+
+    override fun onCleared() {
+        setUiVisible(false)
+        super.onCleared()
     }
 
     fun playPause() {
@@ -87,12 +119,12 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun seekTo(positionMs: Long) {
-        commands.seekTo(positionMs)
+        if (commands.seekTo(positionMs) && uiVisible.value && positionConsumers > 0) {
+            _displayedPositionMs.value = positionMs.coerceAtLeast(0L)
+        }
     }
 
-    fun setVolume(value: Int) {
-        commands.setVolume(value)
-    }
+    fun setVolume(value: Int): Boolean = commands.setVolume(value)
 
     fun reconnect(forceScan: Boolean = false) {
         commands.reconnect("user", forceScan)
@@ -100,6 +132,11 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
 
     fun requestFullLyrics() {
         commands.requestFullLyrics()
+    }
+
+    internal fun consumeSecondaryDisplay(lyrics: LyricsState, mode: LyricDisplayMode) {
+        if (mode.showsTranslation) repository.consumeSecondaryDisplay(lyrics, "translation")
+        if (mode.showsRomanization) repository.consumeSecondaryDisplay(lyrics, "romanization")
     }
 
     fun ensureFullLyrics() {
@@ -183,6 +220,10 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
         _displayedPositionMs.value = repository.displayedPositionMs()
     }
 
+    internal fun retrySecondary(mode: String, progress: com.example.controllerapp.model.SecondaryProgress) {
+        repository.retrySecondary(mode, progress)
+    }
+
     fun updateLyricMode(value: LyricDisplayMode) {
         repository.updateLyricMode(value)
     }
@@ -222,7 +263,7 @@ class ControllerViewModel(application: Application) : AndroidViewModel(applicati
         }
         _reduceAnimations.value = !PlaybackClockPolicy.animationsEnabled(
             performanceMode = performanceMode,
-            systemPowerSaveMode = isPowerSaveMode(),
+            systemPowerSaveMode = powerSave.value,
             systemAnimationsEnabled = animationsEnabled
         )
     }

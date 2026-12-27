@@ -1,0 +1,7 @@
+{"type":"historyPayloadStart","requestId":"history-head-ABCD1234","responseType":"playHistoryPage","size":315,"chunks":5}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":0,"data":"eyJ0eXBlIjoicGxheUhpc3RvcnlQYWdlIiwicmVxdWVzdElkIjoiaGlzdG9yeS1oZWFkLUFCQ0QxMjM0IiwiaXRlbXMiOlt7"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":1,"data":"InNlc3Npb25JZCI6MjAwMCwidHJhY2tLZXkiOiJmaXh0dXJlIiwidGl0bGUiOiLlpI\/ml6Xwn461IFwvIOa1i+ivlSIs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":2,"data":"ImFydGlzdCI6IkEiLCJhbGJ1bSI6IkIiLCJhcnR3b3JrSWQiOm51bGwsInN0YXJ0ZWRBdCI6MTIzLCJlbmRlZEF0IjpudWxs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":3,"data":"LCJsaXN0ZW5lZE1zIjoxMDAwLCJkdXJhdGlvbk1zIjoxOTAwMDAsImNvdW50ZWRQbGF5Ijp0cnVlfV0sImhhc01vcmUiOnRy"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":4,"data":"dWUsIm5leHRCZWZvcmVTZXNzaW9uSWQiOjIwMDB9"}
+{"type":"historyPayloadEnd","requestId":"history-head-ABCD1234","responseType":"playHistoryPage"}

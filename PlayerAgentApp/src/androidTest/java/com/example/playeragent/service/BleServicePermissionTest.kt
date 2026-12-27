@@ -52,23 +52,32 @@ class BleServicePermissionTest {
     @Test
     fun deniedDebugActionsDoNotColdStartAServiceAndStopRemainsAvailable() {
         requireMissingPermissions()
-        for (action in listOf(
+        val blockedActions = listOf(
             PlayerAgentDebugControlReceiver.ACTION_START_BLE_SERVICE,
             PlayerAgentDebugControlReceiver.ACTION_RECOVER_BLE_STACK,
             PlayerAgentDebugControlReceiver.ACTION_DUMP_BLE_DIAGNOSTICS,
             PlayerAgentDebugControlReceiver.ACTION_REFRESH_CURRENT_LYRIC
-        )) {
+        )
+        for (action in blockedActions) {
             broadcast(action)
-            val shortAction = action.substringAfterLast('.')
-            assertTrue(logs().contains("skipped action=$shortAction reason=permission_missing"))
+            assertFalse("unexpected service after $action", PlayerAgentForegroundService.isRunning())
+            assertFalse("unexpected registration after $action", serviceRegistered())
         }
         broadcast(PlayerAgentDebugControlReceiver.ACTION_STOP_BLE_SERVICE)
-        assertTrue(logs().contains("completed action=STOP_BLE_SERVICE stopped=false"))
-        assertFalse(logs().contains("forwarded to service"))
-        assertFalse(logs().contains("Foreground service started"))
+
+        // The ordered broadcast completes on the main thread. The separate
+        // logcat reader can still be behind. Require all receipts in one
+        // snapshot, including STOP, and never retry a wrong STOP result.
+        val expected = blockedActions.map { "skipped action=${it.substringAfterLast('.')} reason=permission_missing" }
+        val stop = "completed action=STOP_BLE_SERVICE stopped="
+        val output = awaitLogEntries(expected + stop)
+        assertTrue(output, output.contains("${stop}false"))
+        assertFalse(output, output.contains("${stop}true"))
+        assertFalse(output, output.contains("forwarded to service"))
+        assertFalse(output, output.contains("Foreground service started"))
         assertFalse(PlayerAgentForegroundService.isRunning())
         assertFalse(serviceRegistered())
-        assertNoFatal()
+        assertNoFatal(output)
     }
 
     @Test
@@ -96,7 +105,7 @@ class BleServicePermissionTest {
         assertFalse(output.contains("Foreground service started"))
         assertFalse(output.contains("[BleHealth] recover start"))
         assertFalse(output.contains("ForegroundServiceDidNotStartInTimeException"))
-        assertNoFatal()
+        assertNoFatal(output)
     }
 
     @Test
@@ -149,8 +158,20 @@ class BleServicePermissionTest {
         assertTrue(message, predicate())
     }
 
-    private fun assertNoFatal() {
-        val output = logs()
+    private fun awaitLogEntries(expected: List<String>): String {
+        val deadline = SystemClock.elapsedRealtime() + 8_000L
+        while (true) {
+            val output = logs()
+            val missing = expected.filterNot { output.contains(it) }
+            if (missing.isEmpty()) return output
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                throw AssertionError("Missing log entries $missing\n$output")
+            }
+            SystemClock.sleep(25L)
+        }
+    }
+
+    private fun assertNoFatal(output: String = logs()) {
         assertFalse(output, output.contains("FATAL EXCEPTION"))
         assertFalse(output, output.contains("ANR in ${context.packageName}"))
     }

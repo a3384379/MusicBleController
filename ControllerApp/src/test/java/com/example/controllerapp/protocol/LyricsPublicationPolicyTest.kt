@@ -10,6 +10,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LyricsPublicationPolicyTest {
+    @Test
+    fun orderedSnapshotsAvoidCopiesAndUnorderedInputIsStillSorted() {
+        assertSame(full, LyricsPublicationPolicy.inDocumentOrder(full))
+        val unordered = full.reversed()
+        assertEquals(full, LyricsPublicationPolicy.inDocumentOrder(unordered))
+        assertEquals(59, unordered.first().index)
+        val partial = LyricsPublicationPolicy.publishPartial(LyricsState(), "song", 1L, full)
+        assertSame(full, partial.partialFullLines)
+        val final = LyricsPublicationPolicy.publishFull(partial, "song", 1L, full, 1, "legacy")
+        assertSame(full, final.fullLines)
+    }
+
     private val full = (0 until 60).map { index ->
         LyricLine(index, index * 1_000L, 900L, "full-$index")
     }

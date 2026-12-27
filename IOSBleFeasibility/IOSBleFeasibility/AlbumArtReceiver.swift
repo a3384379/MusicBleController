@@ -68,6 +68,7 @@ private struct AlbumArtCacheMetadata: Codable {
 }
 
 private struct AlbumArtCacheValidation {
+    var version: TimeInterval = 0
     let image: UIImage?
     let quality: String
     let source: String
@@ -259,7 +260,11 @@ final class AlbumArtReceiver {
     private(set) var artworkEnhancementStatus = ArtworkEnhancementDebugStatus()
     private(set) var artworkEnhancementTargetPixelSize = 780
     private(set) var artworkEnhancementSharpness = 0.30
-    private(set) var currentAlbumArtID = ""
+    private var enhancementRevision = 0
+    private var cacheStatsRevision = 0
+    private(set) var currentAlbumArtID = "" {
+        didSet { if oldValue != currentAlbumArtID { enhancementRevision &+= 1 } }
+    }
     private var displayedAlbumArtID = ""
     private var authoritativeAlbumArtID = ""
     private var deferredAlbumArtOfferWorkItem: DispatchWorkItem?
@@ -327,18 +332,78 @@ final class AlbumArtReceiver {
     private var predictiveHqRequestTimes: [String: Date] = [:]
     private var sourceRefreshAttemptedAlbumArtIDs: Set<String> = []
     private var sourceRefreshInFlightAlbumArtIDs: Set<String> = []
-    private var albumArtCacheLookupToken: UUID?
-    private let albumArtCacheWriteQueue = DispatchQueue(
-        label: "com.sqz.IOSBleFeasibility.albumArtCacheWrite",
-        qos: .utility
-    )
+    // The receiver displays a single identity. A generation change cancels both consumers.
+    private typealias Validation = AlbumArtCacheValidation
+    private typealias ValidationConsumer = (Validation, Validation, Validation) -> Void
+    private var lookup: Progress?
+    private enum LookupPurpose { case display, offer }
+    private var lookupConsumers: [LookupPurpose: ValidationConsumer] = [:]
+    private let cacheDirectory: URL?
+    private var lookupResult: (TimeInterval, Validation, Validation, Validation)?
+    private var diskRevision = 0
+    private var sessionRevision = 0
+    private var acceptedPreview: (id: String, width: Int, height: Int)?
+    private var recentChecks: [String: (track: String, version: TimeInterval, bytes: Int,
+                                       width: Int, height: Int, checked: TimeInterval)] = [:]
+    var reuseRecentChecks = false
+    var validationClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private(set) var validationReads = 0
+    private(set) var reusableOffers = 0
+    private var memoryObserver: NSObjectProtocol?
+
+    private func invalidateLookup() {
+        diskRevision &+= 1
+        lookup?.cancel()
+        lookup = nil
+        lookupResult = nil
+        lookupConsumers.removeAll()
+    }
+
+    deinit {
+        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
+    }
     private var artworkEnhancementEnabled = PreferencesStore.shared.artworkEnhancementEnabled
     private var artworkEnhancementABOriginalMode = false
 
-    init(delegate: AlbumArtReceiverDelegate?) {
+    init(delegate: AlbumArtReceiverDelegate?, cacheDirectory: URL? = nil) {
+        self.cacheDirectory = cacheDirectory
         self.delegate = delegate
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.lookupResult = nil }
         loadArtworkEnhancementSettings()
         updateArtworkEnhancementStatus(message: "ready")
+        refreshArtworkCacheStats()
+        // Initial enumeration must not block a foreground decode. Reconcile
+        // only groups written during the scan before publishing the accounting.
+        DispatchQueue.global(qos: .background).async { [weak self] in
+            guard let self else { return }
+            let store = OriginalArtworkStore(directory: self.albumArtCacheDirectory())
+            do {
+                _ = try store.audit()
+                ArtworkImageCache.shared.performIO { [weak self] in
+                    guard let self else { return }
+                    for key in self.pendingOriginalChanges { store.refresh(key) }
+                    self.pendingOriginalChanges.removeAll()
+                    self.originals = store
+                    if let report = try? store.audit() {
+                        self.reportCacheValidation("[OriginalArtwork] ids=\(report.count) bytes=\(report.bytes) orphan=\(report.orphans) over=\(report.over)")
+                    }
+                }
+            } catch {
+                self.reportCacheValidation("[OriginalArtwork] scan failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    // Owned by ArtworkImageCache.performIO. Production never deletes originals
+    // to meet a quota until offline references and recoverability can be proven.
+    private var originals: OriginalArtworkStore?
+    private var pendingOriginalChanges: Set<String> = []
+
+    private func originalChanged(_ id: String) {
+        let key = Self.sha256(id)
+        if let originals { originals.refresh(key) } else { pendingOriginalChanges.insert(key) }
     }
 
     private func realtimeMonoMs() -> Int64 {
@@ -389,7 +454,7 @@ final class AlbumArtReceiver {
         log("[AlbumArtOffer] id=\(id) currentTitle=\(delegate?.albumArtCurrentTitle ?? "-")")
         recordPredictiveOffer(id: id)
         handleAlbumArtIdentity(id)
-        loadAlbumArtCacheValidations(id: id) { [weak self] hqValidation, previewValidation, _ in
+        loadAlbumArtCacheValidations(id: id, purpose: .offer) { [weak self] hqValidation, previewValidation, _ in
             guard let self else { return }
             self.applyAlbumArtOffer(
                 id: id,
@@ -408,9 +473,24 @@ final class AlbumArtReceiver {
             log("[AlbumArt-iOS] stale cache lookup discarded id=\(id)")
             return
         }
-        let sourceRefreshAlreadyAttempted = sourceRefreshAttemptedAlbumArtIDs.contains(id)
+        let sourceRefreshAlreadyAttempted = sourceRefreshAttemptedAlbumArtIDs.contains(id) &&
+            !reuseRecentChecks
         let sourceRefreshInFlight = sourceRefreshInFlightAlbumArtIDs.contains(id)
-        let hqNeedsRefresh = AlbumArtSourceRefreshPolicy.needsRefresh(
+        if sourceRefreshInFlight {
+            log("[AlbumArtRefresh] refresh_already_requested id=\(id)")
+            return
+        }
+        var reuse = false
+        if let check = recentChecks[id], !forceRefreshAlbumArtIDs.contains(id),
+           check.track == delegate?.albumArtCurrentTrackID,
+           check.version == hqValidation.version, check.bytes == hqValidation.bytes,
+           check.width == hqValidation.pixelWidth, check.height == hqValidation.pixelHeight,
+           hqValidation.source == "unknown", hqValidation.valid, !hqValidation.expired,
+           (0..<30).contains(validationClock() - check.checked) {
+            reusableOffers += 1
+            reuse = reuseRecentChecks
+        }
+        let hqNeedsRefresh = !reuse && AlbumArtSourceRefreshPolicy.needsRefresh(
             cacheRequiresRefresh: hqValidation.shouldRefreshOnOffer,
             refreshAttempted: sourceRefreshAlreadyAttempted,
             refreshInFlight: sourceRefreshInFlight
@@ -487,6 +567,8 @@ final class AlbumArtReceiver {
     /// Cached files are deliberately retained so the same track can still use the disk cache
     /// after QQ Music creates a new media session.
     func clearCurrentIdentity(reason: String) {
+        invalidateLookup()
+        acceptedPreview = nil
         let previousID = currentAlbumArtID
         guard !previousID.isEmpty ||
                 !authoritativeAlbumArtID.isEmpty ||
@@ -857,6 +939,8 @@ final class AlbumArtReceiver {
 
     @discardableResult
     func forceRefreshCurrentAlbumArt() -> Bool {
+        recentChecks.removeValue(forKey: currentAlbumArtID)
+        invalidateLookup()
         let id = currentAlbumArtID
         guard !id.isEmpty else {
             log("[AlbumArtRefresh] force refresh skipped reason=no artwork id")
@@ -865,6 +949,7 @@ final class AlbumArtReceiver {
         log("[AlbumArtRefresh] force refresh id=\(id)")
         ArtworkEnhancementManager.shared.cancel(artworkId: id)
         ArtworkEnhancementManager.shared.clearCachedArtwork(artworkId: id) { [weak self] in
+            self?.refreshArtworkCacheStats()
             self?.log("[ArtworkEnhance] cache removed id=\(id) reason=force refresh")
         }
         requestedAlbumArtKeys.remove("\(id)|preview")
@@ -904,11 +989,7 @@ final class AlbumArtReceiver {
             notifyStateChanged()
             return
         }
-        if let cached = cachedEnhancedAlbumArt(id: currentAlbumArtID) {
-            setAlbumArtDisplay(image: cached.image, id: currentAlbumArtID, quality: .enhanced, reason: "enable cacheHit")
-        } else {
-            startArtworkEnhancementFromCachedHq(id: currentAlbumArtID, reason: "enable")
-        }
+        loadEnhancedAlbumArtIfAvailable(id: currentAlbumArtID, reason: "enable")
     }
 
     func setArtworkEnhancementTargetPixelSize(_ value: Int) {
@@ -941,6 +1022,7 @@ final class AlbumArtReceiver {
         ArtworkEnhancementManager.shared.clearCache { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.refreshArtworkCacheStats()
                 self.updateArtworkEnhancementStatus(message: "cache cleared")
                 self.log("[ArtworkEnhance] cache cleared")
                 self.notifyStateChanged()
@@ -960,22 +1042,39 @@ final class AlbumArtReceiver {
 
     func toggleArtworkEnhancementABComparison() {
         guard !currentAlbumArtID.isEmpty else { return }
+        let id = currentAlbumArtID
         artworkEnhancementABOriginalMode.toggle()
-        if artworkEnhancementABOriginalMode,
-           let hq = validateCachedAlbumArt(id: currentAlbumArtID, preferredQuality: "hq") {
-            setAlbumArtDisplay(image: hq.image, id: currentAlbumArtID, quality: .hq, reason: "A/B original", force: true)
-            updateArtworkEnhancementStatus(message: "A/B original HQ")
-        } else if let cached = cachedEnhancedAlbumArt(id: currentAlbumArtID, allowLowGain: true) {
-            setAlbumArtDisplay(image: cached.image, id: currentAlbumArtID, quality: .enhanced, reason: "A/B enhanced", force: true)
-            updateArtworkEnhancementStatus(message: "A/B enhanced")
-        } else {
-            artworkEnhancementABOriginalMode = false
-            updateArtworkEnhancementStatus(message: "no enhanced cache")
+        guard artworkEnhancementABOriginalMode else {
+            loadEnhancedAlbumArtIfAvailable(id: id, reason: "A/B enhanced", comparison: true)
+            return
         }
-        notifyStateChanged()
+        enhancementRevision &+= 1
+        let revision = enhancementRevision
+        ArtworkImageCache.shared.performIO { [weak self] in
+            guard let self else { return }
+            let hq = self.validateCachedAlbumArt(id: id, preferredQuality: "hq")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.enhancementRevision == revision, self.currentAlbumArtID == id,
+                      self.artworkEnhancementABOriginalMode else { return }
+                if let hq {
+                    self.setAlbumArtDisplay(image: hq.image, id: id, quality: .hq,
+                                            reason: "A/B original", force: true)
+                    self.updateArtworkEnhancementStatus(message: "A/B original HQ")
+                } else {
+                    self.artworkEnhancementABOriginalMode = false
+                    self.loadEnhancedAlbumArtIfAvailable(id: id, reason: "A/B enhanced", comparison: true)
+                }
+                self.notifyStateChanged()
+            }
+        }
     }
 
     func resetForReconnect(reason: String) {
+        invalidateLookup()
+        acceptedPreview = nil
+        sessionRevision &+= 1
+        recentChecks.removeAll()
+        enhancementRevision &+= 1
         resetAlbumArtTransfer()
         resetBinaryAlbumArtTransfer(reason: reason)
         binaryAlbumArtRetryCounts.removeAll()
@@ -1056,12 +1155,7 @@ final class AlbumArtReceiver {
             payloadType: quality,
             result: "started"
         )
-        ArtworkImageCache.shared.decode(
-            data: jpegData,
-            artworkId: id,
-            quality: quality,
-            maximumPixelSize: ArtworkImageCache.mainArtworkMaximumPixelSize
-        ) { [weak self] image in
+        decodeReceivedArtwork(jpegData, id: id, quality: quality) { [weak self] image, previewArea in
             guard let self,
                   self.albumArtDecodeToken == decodeToken,
                   self.currentAlbumArtID == id,
@@ -1087,7 +1181,7 @@ final class AlbumArtReceiver {
                 quality: quality,
                 data: jpegData,
                 image: image,
-                source: "transfer"
+                source: "transfer", previewArea: previewArea
             )
             self.resetAlbumArtTransfer()
         }
@@ -1158,12 +1252,7 @@ final class AlbumArtReceiver {
             payloadType: quality,
             result: "started"
         )
-        ArtworkImageCache.shared.decode(
-            data: jpegData,
-            artworkId: id,
-            quality: quality,
-            maximumPixelSize: ArtworkImageCache.mainArtworkMaximumPixelSize
-        ) { [weak self] image in
+        decodeReceivedArtwork(jpegData, id: id, quality: quality) { [weak self] image, previewArea in
             guard let self,
                   self.albumArtDecodeToken == decodeToken,
                   self.currentAlbumArtID == id,
@@ -1203,7 +1292,7 @@ final class AlbumArtReceiver {
                 quality: quality,
                 data: jpegData,
                 image: image,
-                source: "binary"
+                source: "binary", previewArea: previewArea
             )
             RealtimeTraceStore.shared.record(
                 stage: quality == "preview" ? "previewTransferEnd" : "hqTransferEnd",
@@ -1261,12 +1350,36 @@ final class AlbumArtReceiver {
         return true
     }
 
+    private func decodeReceivedArtwork(_ data: Data, id: String, quality: String,
+                                       completion: @escaping (UIImage?, Int) -> Void) {
+        let accepted = acceptedPreview
+        let revision = diskRevision
+        ArtworkImageCache.shared.performIO { [weak self] in
+            guard let self else { return }
+            let image = ArtworkImageCache.downsampledImage(data: data,
+                maximumPixelSize: ArtworkImageCache.mainArtworkMaximumPixelSize)
+            var area = 0
+            if quality == "hq" {
+                if let accepted, accepted.id == id {
+                    area = accepted.width * accepted.height
+                } else if let metadata = self.cachedAlbumArtMetadata(id: id, quality: "preview") {
+                    area = metadata.pixelWidth * metadata.pixelHeight
+                }
+            }
+            let previewArea = area
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                completion(revision == self.diskRevision ? image : nil, previewArea)
+            }
+        }
+    }
+
     private func finishDecodedAlbumArt(
         id: String,
         quality: String,
         data: Data,
         image: UIImage,
-        source: String
+        source: String, previewArea: Int
     ) {
         let disposition = AlbumArtPlaceholderPolicy.disposition(
             image: image,
@@ -1285,11 +1398,11 @@ final class AlbumArtReceiver {
             if quality == "hq" || quality == "full" {
                 requestedHqAlbumArtIDs.remove(id)
             }
-            removeCachedAlbumArt(
-                id: id,
-                quality: quality == "full" ? nil : quality,
-                reason: "qq fallback placeholder"
-            )
+            // The provisional payload has never been written. Retain any verified original.
+            forceRefreshAlbumArtIDs.remove(id)
+            sourceRefreshInFlightAlbumArtIDs.remove(id)
+            sourceRefreshAttemptedAlbumArtIDs.remove(id)
+            recentChecks.removeValue(forKey: id)
             if id == currentAlbumArtID {
                 updateArtworkEnhancementStatus(message: "waiting for real artwork")
                 scheduleProvisionalAlbumArtRefresh(id: id)
@@ -1299,7 +1412,9 @@ final class AlbumArtReceiver {
         }
 
         cancelProvisionalAlbumArtRefresh(clearAttemptsFor: id)
-        if quality == "hq", !shouldAcceptHqAlbumArt(image: image, data: data, id: id) {
+        if quality == "hq", image.pixelWidth * image.pixelHeight <= previewArea {
+            log("[AlbumArtHQ] ignored reason=no visual upgrade")
+            requestedHqAlbumArtIDs.remove(id)
             forceRefreshAlbumArtIDs.remove(id)
             sourceRefreshInFlightAlbumArtIDs.remove(id)
             requestedAlbumArtKeys.remove("\(id)|\(quality)")
@@ -1309,6 +1424,7 @@ final class AlbumArtReceiver {
             return
         }
 
+        if quality == "preview" { acceptedPreview = (id, image.pixelWidth, image.pixelHeight) }
         saveAlbumArt(data, id: id, quality: quality, image: image)
         if id == currentAlbumArtID {
             if quality == "hq" || artworkDisplayQuality < .hq {
@@ -1335,6 +1451,10 @@ final class AlbumArtReceiver {
         } else if quality == "hq" || quality == "full" {
             forceRefreshAlbumArtIDs.remove(id)
             sourceRefreshInFlightAlbumArtIDs.remove(id)
+            // A successful refresh may expire without another identity change.
+            // In the opt-in policy the versioned cache, not this one-shot fence,
+            // decides whether a future offer should initiate a fresh check.
+            if reuseRecentChecks { sourceRefreshAttemptedAlbumArtIDs.remove(id) }
             recordPredictiveHqReady(id: id)
         }
         notifyStateChanged()
@@ -1351,7 +1471,8 @@ final class AlbumArtReceiver {
         forceRefreshAlbumArtIDs.removeAll()
         cancelProvisionalAlbumArtRefresh()
         albumArtDecodeToken = nil
-        albumArtCacheLookupToken = nil
+        invalidateLookup()
+        acceptedPreview = nil
         currentCachedAlbumArtQuality = ""
         artworkDisplayQuality = .placeholder
         hqAlbumArtUnavailableReason = "-"
@@ -1373,7 +1494,7 @@ final class AlbumArtReceiver {
         resetBinaryAlbumArtTransfer(reason: "track changed")
         cancelHqAlbumArtRequest()
 
-        loadAlbumArtCacheValidations(id: id) { [weak self] hq, preview, legacy in
+        loadAlbumArtCacheValidations(id: id, purpose: .display) { [weak self] hq, preview, legacy in
             guard let self, self.currentAlbumArtID == id else { return }
             let selected: AlbumArtCacheValidation? = {
                 if hq.shouldDisplayWhileRefreshing { return hq }
@@ -2023,39 +2144,46 @@ final class AlbumArtReceiver {
         albumArtRequestStartTimeouts.removeValue(forKey: key)?.cancel()
     }
 
-    private func loadAlbumArtCacheValidations(
-        id: String,
-        completion: @escaping (
-            AlbumArtCacheValidation,
-            AlbumArtCacheValidation,
-            AlbumArtCacheValidation
-        ) -> Void
-    ) {
-        let token = UUID()
-        albumArtCacheLookupToken = token
+    private func loadAlbumArtCacheValidations(id: String, purpose: LookupPurpose, completion: @escaping ValidationConsumer) {
+        guard id == currentAlbumArtID else { return }
+        if let (time, hq, preview, legacy) = lookupResult,
+           (0..<0.25).contains(validationClock() - time) {
+            completion(hq, preview, legacy)
+            return
+        }
+        // A slow disk may outlive many duplicate offers. Keep one continuation per purpose.
+        lookupConsumers[purpose] = completion
+        guard lookup == nil else { return }
+        let task = Progress(totalUnitCount: 1)
+        let needsLegacy = lookupConsumers[.display] != nil
+        lookup = task
+        validationReads += 1
         ArtworkImageCache.shared.performIO { [weak self] in
-            guard let self else { return }
-            let hq = self.readAlbumArtCacheValidation(
-                id: id,
-                preferredQuality: "hq"
-            )
-            let preview = self.readAlbumArtCacheValidation(
-                id: id,
-                preferredQuality: "preview"
-            )
-            let legacy = self.readAlbumArtCacheValidation(
-                id: id,
-                preferredQuality: nil
-            )
+            guard let self, !task.isCancelled else { return }
+            let hq = self.readAlbumArtCacheValidation(id: id, preferredQuality: "hq")
+            guard !task.isCancelled else { return }
+            let missing = Validation(image: nil, quality: "preview", source: "unknown",
+                ageMs: 0, ttlMs: 0, pixelWidth: 0, pixelHeight: 0, bytes: 0,
+                valid: false, expired: false, reason: "not_needed")
+            let preview = hq.shouldDisplayWhileRefreshing ? missing :
+                self.readAlbumArtCacheValidation(id: id, preferredQuality: "preview")
+            guard !task.isCancelled else { return }
+            let legacy = !needsLegacy || hq.shouldDisplayWhileRefreshing || preview.shouldDisplayWhileRefreshing ? missing :
+                self.readAlbumArtCacheValidation(id: id, preferredQuality: nil)
+            if let rate = self.originals?.record(Self.sha256(id), hit: hq.valid || preview.valid || legacy.valid) {
+                self.reportCacheValidation("[OriginalArtwork] hitRate=\(rate)")
+            }
             DispatchQueue.main.async { [weak self] in
-                guard let self,
-                      self.albumArtCacheLookupToken == token,
-                      self.currentAlbumArtID == id else {
-                    return
-                }
+                guard let self, self.lookup === task, self.currentAlbumArtID == id else { return }
+                let revision = self.diskRevision
+                let consumers = self.lookupConsumers
+                self.lookupConsumers.removeAll()
+                self.lookup = nil
+                self.lookupResult = (self.validationClock(), hq, preview, legacy)
                 self.logAlbumArtValidation(id: id, validation: hq)
                 self.logAlbumArtValidation(id: id, validation: preview)
-                completion(hq, preview, legacy)
+                consumers[.display]?(hq, preview, legacy)
+                if self.diskRevision == revision { consumers[.offer]?(hq, preview, legacy) }
             }
         }
     }
@@ -2150,6 +2278,7 @@ final class AlbumArtReceiver {
         }
 
         return AlbumArtCacheValidation(
+            version: fileModifiedAt(imageURL) ?? 0,
             image: image,
             quality: quality,
             source: source,
@@ -2179,62 +2308,33 @@ final class AlbumArtReceiver {
         consoleLog(message)
     }
 
-    private func loadEnhancedAlbumArtIfAvailable(id: String, reason: String) {
+    private func loadEnhancedAlbumArtIfAvailable(id: String, reason: String, comparison: Bool = false) {
         guard artworkEnhancementEnabled else { return }
+        enhancementRevision &+= 1
+        let revision = enhancementRevision
         let target = artworkEnhancementTargetPixelSize
         let sharpness = artworkEnhancementSharpness
-        ArtworkImageCache.shared.performIO { [weak self] in
-            guard let self else { return }
-            let result = ArtworkEnhancementManager.shared.cachedEnhancedArtwork(
-                artworkId: id,
-                targetPixelSize: target,
-                sharpness: sharpness
-            )
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.currentAlbumArtID == id else { return }
-                if let result, result.shouldAutoDisplay {
-                    self.setAlbumArtDisplay(
-                        image: result.image,
-                        id: id,
-                        quality: .enhanced,
-                        reason: "\(reason) enhanced"
-                    )
-                    self.delegate?.albumArtPublishLiveArtwork(
-                        image: result.image,
-                        key: id,
-                        reason: "enhancedCacheHit"
-                    )
-                } else {
-                    self.startArtworkEnhancementFromCachedHq(
-                        id: id,
-                        reason: reason
-                    )
+        ArtworkEnhancementManager.shared.loadEnhancedArtwork(artworkId: id, target: target,
+            sharpness: sharpness) { [weak self] result in
+            guard let self, self.enhancementRevision == revision, self.currentAlbumArtID == id,
+                  self.artworkEnhancementEnabled, !self.artworkEnhancementABOriginalMode,
+                  self.artworkEnhancementTargetPixelSize == target,
+                  self.artworkEnhancementSharpness == sharpness else { return }
+            if let result, comparison || result.shouldAutoDisplay {
+                self.setAlbumArtDisplay(image: result.image, id: id, quality: .enhanced,
+                    reason: reason, force: comparison)
+                if comparison {
+                    self.updateArtworkEnhancementStatus(message: "A/B enhanced")
+                } else if reason != "enable" {
+                    self.delegate?.albumArtPublishLiveArtwork(image: result.image, key: id, reason: "enhancedCacheHit")
                 }
+            } else if comparison {
+                self.updateArtworkEnhancementStatus(message: "no enhanced cache")
+            } else {
+                self.startArtworkEnhancementFromCachedHq(id: id, reason: reason)
             }
+            self.notifyStateChanged()
         }
-    }
-
-    private func cachedEnhancedAlbumArt(id: String, allowLowGain: Bool = false) -> ArtworkEnhancementResult? {
-        guard artworkEnhancementEnabled else { return nil }
-        guard let result = ArtworkEnhancementManager.shared.cachedEnhancedArtwork(
-            artworkId: id,
-            targetPixelSize: artworkEnhancementTargetPixelSize,
-            sharpness: artworkEnhancementSharpness,
-            logger: { [weak self] message in
-                self?.log(message)
-                self?.consoleLog(message)
-            }
-        ) else {
-            return nil
-        }
-        if !allowLowGain, !result.shouldAutoDisplay {
-            log(
-                "[ArtworkEnhance] cache ignored reason=edge gain < 5% " +
-                    "id=\(id) gain=\(String(format: "%.2f", result.edgeGainPercent))"
-            )
-            return nil
-        }
-        return result
     }
 
     private func setAlbumArtDisplay(
@@ -2307,6 +2407,8 @@ final class AlbumArtReceiver {
     }
 
     private func startArtworkEnhancementFromCachedHq(id: String, reason: String) {
+        enhancementRevision &+= 1
+        let revision = enhancementRevision
         let fileURL = albumArtCacheURL(id: id, quality: "hq")
         ArtworkImageCache.shared.performIO { [weak self] in
             guard let self else { return }
@@ -2318,7 +2420,7 @@ final class AlbumArtReceiver {
                 )
             }
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.currentAlbumArtID == id else { return }
+                guard let self, self.enhancementRevision == revision, self.currentAlbumArtID == id else { return }
                 guard let data, let image else {
                     self.updateArtworkEnhancementStatus(message: "HQ cache missing")
                     self.notifyStateChanged()
@@ -2380,11 +2482,9 @@ final class AlbumArtReceiver {
             notifyStateChanged()
             return
         }
-        if cachedEnhancedAlbumArt(id: id) != nil {
-            notifyStateChanged()
-            return
-        }
-
+        // The worker validates the exact source hash before reusing an enhanced image.
+        enhancementRevision &+= 1
+        let revision = enhancementRevision
         let request = ArtworkEnhancementRequest(
             artworkId: id,
             sourceData: sourceData,
@@ -2394,6 +2494,7 @@ final class AlbumArtReceiver {
             sharpness: artworkEnhancementSharpness,
             screenScale: UIScreen.main.scale
         )
+        let requestedAt = DispatchTime.now().uptimeNanoseconds
         ArtworkEnhancementManager.shared.enhance(
             request: request,
             logger: { [weak self] message in
@@ -2404,9 +2505,16 @@ final class AlbumArtReceiver {
                 guard let self else { return }
                 switch result {
                 case .success(let enhanced):
-                    guard self.currentAlbumArtID == id else {
+                    guard self.currentAlbumArtID == id, self.enhancementRevision == revision,
+                          self.artworkEnhancementEnabled, self.artworkEnhancementTargetPixelSize == target,
+                          self.artworkEnhancementSharpness == request.sharpness else {
                         self.log("[ArtworkEnhance] stale result ignored id=\(id)")
                         return
+                    }
+                    if let stats = enhanced.cacheStats {
+                        self.cacheStatsRevision &+= 1
+                        self.artworkEnhancementStatus.enhancedCacheFiles = stats.files
+                        self.artworkEnhancementStatus.enhancedCacheBytes = stats.bytes
                     }
                     self.artworkEnhancementStatus.lastProcessingCostMs = enhanced.processingTimeMs
                     self.artworkEnhancementStatus.lastEdgeGainPercent = enhanced.edgeGainPercent
@@ -2427,7 +2535,12 @@ final class AlbumArtReceiver {
                         return
                     }
                     self.setAlbumArtDisplay(image: enhanced.image, id: id, quality: .enhanced, reason: "enhancement complete")
+                    let elapsed = (DispatchTime.now().uptimeNanoseconds - requestedAt) / 1_000_000
+                    self.log("[ArtworkEnhance] resultPublishMs=\(elapsed)")
+                case .failure(ArtworkEnhancementManager.EnhancementError.cancelled):
+                    return
                 case .failure(let error):
+                    guard self.currentAlbumArtID == id else { return }
                     self.updateArtworkEnhancementStatus(message: error.localizedDescription)
                     self.notifyStateChanged()
                 }
@@ -2435,15 +2548,25 @@ final class AlbumArtReceiver {
         )
     }
 
+    private func refreshArtworkCacheStats() {
+        cacheStatsRevision &+= 1
+        let revision = cacheStatsRevision
+        ArtworkEnhancementManager.shared.loadCacheStats { [weak self] files, bytes in
+            guard let self, self.cacheStatsRevision == revision,
+                  self.artworkEnhancementStatus.enhancedCacheFiles != files ||
+                  self.artworkEnhancementStatus.enhancedCacheBytes != bytes else { return }
+            self.artworkEnhancementStatus.enhancedCacheFiles = files
+            self.artworkEnhancementStatus.enhancedCacheBytes = bytes
+            self.notifyStateChanged()
+        }
+    }
+
     private func updateArtworkEnhancementStatus(message: String? = nil) {
-        let stats = ArtworkEnhancementManager.shared.cacheStats()
         artworkEnhancementStatus.enabled = artworkEnhancementEnabled
         artworkEnhancementStatus.targetPixelSize = artworkEnhancementTargetPixelSize
         artworkEnhancementStatus.sharpness = artworkEnhancementSharpness
         artworkEnhancementStatus.displayQuality = artworkDisplayQuality
         artworkEnhancementStatus.cacheHit = artworkDisplayQuality == .enhanced
-        artworkEnhancementStatus.enhancedCacheFiles = stats.files
-        artworkEnhancementStatus.enhancedCacheBytes = stats.bytes
         artworkEnhancementStatus.target = "\(artworkEnhancementTargetPixelSize)x\(artworkEnhancementTargetPixelSize)"
         if let message {
             artworkEnhancementStatus.lastMessage = message
@@ -2466,109 +2589,17 @@ final class AlbumArtReceiver {
         )
     }
 
-    private func validateCachedAlbumArt(id: String, preferredQuality: String? = nil) -> (image: UIImage, quality: String)? {
-        let validation = validateAlbumArtCache(id: id, preferredQuality: preferredQuality)
-        guard validation.valid, !validation.expired, let image = validation.image else { return nil }
-        return (image, validation.quality)
+    private func reportCacheValidation(_ message: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.log(message)
+            self?.consoleLog(message)
+        }
     }
 
-    private func validateAlbumArtCache(id: String, preferredQuality: String? = nil) -> AlbumArtCacheValidation {
-        let imageURL = albumArtCacheURL(id: id, quality: preferredQuality)
-        let metadataURL = albumArtMetadataURL(id: id, quality: preferredQuality)
-        let exists = FileManager.default.fileExists(atPath: imageURL.path)
-        let data = try? Data(contentsOf: imageURL)
-        let size = data?.count ?? 0
-        let image = data.flatMap(UIImage.init(data:))
-        let decoded = image != nil
-        let metadata = readAlbumArtMetadata(from: metadataURL)
-        let pixelWidth = metadata?.pixelWidth ?? image?.pixelWidth ?? 0
-        let pixelHeight = metadata?.pixelHeight ?? image?.pixelHeight ?? 0
-        let source = normalizedAlbumArtSource(metadata?.source)
-        let ttlMs = albumArtCacheTtlMs(source: source)
-        let savedAt = metadata?.effectiveSavedAt ?? fileModifiedAt(imageURL) ?? 0
-        let ageMs: Int64 = savedAt > 0
-            ? max(0, Int64((Date().timeIntervalSince1970 - savedAt) * 1_000))
-            : Int64.max
-        let expired = ageMs > ttlMs
-        let hardExpired = ageMs > ALBUM_ART_HARD_CACHE_TTL_MS
-        let qualityURL = albumArtQualityURL(id: id, quality: preferredQuality)
-        let storedQuality = (try? String(contentsOf: qualityURL, encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let quality = preferredQuality ?? (storedQuality == "preview" ? "preview" : "hq")
-
-        var reason = "ok"
-        var valid = true
-        if !exists {
-            reason = "missing"
-            valid = false
-        } else if !decoded || size <= 0 {
-            reason = "decode_failed"
-            valid = false
-        } else if hardExpired {
-            reason = "hard_ttl_expired"
-            valid = false
-        } else if let image,
-                  AlbumArtPlaceholderPolicy.disposition(
-                    image: image,
-                    dataSize: size
-                  ) == .provisional {
-            reason = "low_information_requires_refresh"
-        } else if expired {
-            reason = "source_ttl_expired"
-        } else if source == "notificationLargeIcon" || source == "unknown" {
-            reason = "source_requires_refresh"
-        } else if pixelWidth <= ALBUM_ART_SMALL_CACHE_PIXEL_LIMIT ||
-                    pixelHeight <= ALBUM_ART_SMALL_CACHE_PIXEL_LIMIT {
-            reason = "small_cache_requires_refresh"
-        }
-
-        let validateMessage =
-            "[AlbumArtCache] validate id=\(id) valid=\(valid) exists=\(exists) " +
-            "quality=\(preferredQuality ?? "legacy") source=\(source) " +
-            "ageMs=\(ageMs == Int64.max ? -1 : ageMs) ttlMs=\(ttlMs) " +
-            "reason=\(reason) size=\(size) " +
-            "pixelSize=\(pixelWidth)x\(pixelHeight) decode=\(decoded)"
-        log(validateMessage)
-        consoleLog(validateMessage)
-
-        guard let image, size > 0 else {
-            if exists {
-                removeCorruptedAlbumArt(id: id, quality: preferredQuality)
-            }
-            return AlbumArtCacheValidation(
-                image: nil,
-                quality: quality,
-                source: source,
-                ageMs: ageMs,
-                ttlMs: ttlMs,
-                pixelWidth: pixelWidth,
-                pixelHeight: pixelHeight,
-                bytes: size,
-                valid: false,
-                expired: expired,
-                reason: reason
-            )
-        }
-        if expired {
-            let message =
-                "[AlbumArtCache] expired id=\(id) source=\(source) " +
-                "ageMs=\(ageMs) ttlMs=\(ttlMs)"
-            log(message)
-            consoleLog(message)
-        }
-        return AlbumArtCacheValidation(
-            image: image,
-            quality: quality,
-            source: source,
-            ageMs: ageMs,
-            ttlMs: ttlMs,
-            pixelWidth: pixelWidth,
-            pixelHeight: pixelHeight,
-            bytes: size,
-            valid: valid,
-            expired: expired,
-            reason: reason
-        )
+    private func validateCachedAlbumArt(id: String, preferredQuality: String? = nil) -> (image: UIImage, quality: String)? {
+        let validation = readAlbumArtCacheValidation(id: id, preferredQuality: preferredQuality)
+        guard validation.valid, !validation.expired, let image = validation.image else { return nil }
+        return (image, validation.quality)
     }
 
     private func handleStaleAlbumArtCacheOffer(
@@ -2579,8 +2610,10 @@ final class AlbumArtReceiver {
         cancelAlbumArtFallback()
         cancelHqAlbumArtRequest()
         let firstRefreshAttempt = sourceRefreshAttemptedAlbumArtIDs.insert(id).inserted
-        sourceRefreshInFlightAlbumArtIDs.insert(id)
-        forceRefreshAlbumArtIDs.insert(id)
+        if firstRefreshAttempt {
+            sourceRefreshInFlightAlbumArtIDs.insert(id)
+            forceRefreshAlbumArtIDs.insert(id)
+        }
         let selected = hqValidation.valid ? hqValidation : previewValidation
         let reason = selected.reason
         let rejectedFallback = reason == "low_information_requires_refresh"
@@ -2643,49 +2676,43 @@ final class AlbumArtReceiver {
         notifyStateChanged()
     }
 
-    private func removeCorruptedAlbumArt(id: String, quality: String? = nil) {
-        removeCachedAlbumArt(id: id, quality: quality, reason: "corrupted")
-    }
-
     private func removeCachedAlbumArt(id: String, quality: String? = nil, reason: String) {
-        ArtworkImageCache.shared.removeAllDecodedImages()
-        let imageURL = albumArtCacheURL(id: id, quality: quality)
-        let qualityURL = albumArtQualityURL(id: id, quality: quality)
-        let metadataURL = albumArtMetadataURL(id: id, quality: quality)
-        try? FileManager.default.removeItem(at: imageURL)
-        try? FileManager.default.removeItem(at: qualityURL)
-        try? FileManager.default.removeItem(at: metadataURL)
-        let message = "[AlbumArtCache] removed id=\(id) quality=\(quality ?? "legacy") reason=\(reason)"
-        log(message)
-        consoleLog(message)
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.removeCachedAlbumArt(id: id, quality: quality, reason: reason)
+            }
+            return
+        }
+        if id == currentAlbumArtID {
+            invalidateLookup()
+            if quality == "preview" { acceptedPreview = nil }
+        }
+        recentChecks.removeValue(forKey: id)
+        ArtworkImageCache.shared.performIO { [weak self] in
+            guard let self else { return }
+            ArtworkImageCache.shared.evictOriginal(id: id, quality: quality ?? "legacy")
+            for url in [self.albumArtCacheURL(id: id, quality: quality),
+                        self.albumArtQualityURL(id: id, quality: quality),
+                        self.albumArtMetadataURL(id: id, quality: quality)] {
+                try? FileManager.default.removeItem(at: url)
+            }
+            self.originalChanged(id)
+            self.reportCacheValidation("[AlbumArtCache] removed id=\(id) reason=\(reason)")
+        }
     }
 
     private func isLikelyPlaceholderAlbumArt(_ image: UIImage, dataSize: Int) -> Bool {
         AlbumArtPlaceholderPolicy.isLowInformation(image, dataSize: dataSize)
     }
 
-    private func shouldAcceptHqAlbumArt(image: UIImage, data: Data, id: String) -> Bool {
-        guard let preview = cachedAlbumArtMetadata(id: id, quality: "preview") else {
-            return true
-        }
-        let hqWidth = image.pixelWidth
-        let hqHeight = image.pixelHeight
-        let hqArea = hqWidth * hqHeight
-        let previewArea = preview.pixelWidth * preview.pixelHeight
-        guard hqArea > previewArea else {
-            let message =
-                "[AlbumArtHQ] ignored reason=no visual upgrade " +
-                "hq=\(hqWidth)x\(hqHeight) preview=\(preview.pixelWidth)x\(preview.pixelHeight) " +
-                "bytes=\(data.count)"
-            log(message)
-            consoleLog(message)
-            return false
-        }
-        return true
-    }
-
     private func saveAlbumArt(_ data: Data, id: String, quality: String, image: UIImage) {
-        albumArtCacheWriteQueue.async { [weak self] in
+        if id == currentAlbumArtID { invalidateLookup() }
+        recentChecks.removeValue(forKey: id)
+        let session = sessionRevision
+        let track = delegate?.albumArtCurrentTrackID ?? ""
+        let verified = quality == "hq" && sourceRefreshInFlightAlbumArtIDs.contains(id) &&
+            min(image.pixelWidth, image.pixelHeight) > max(320, ALBUM_ART_SMALL_CACHE_PIXEL_LIMIT)
+        ArtworkImageCache.shared.performIO { [weak self] in
             guard let self else { return }
             let message: String
             do {
@@ -2719,12 +2746,30 @@ final class AlbumArtReceiver {
                     to: self.albumArtMetadataURL(id: id, quality: quality),
                     options: .atomic
                 )
+                self.originalChanged(id)
+                ArtworkImageCache.shared.evictOriginal(id: id, quality: quality)
+                ArtworkImageCache.shared.store(image, artworkId: id, quality: quality,
+                                               maximumPixelSize: ArtworkImageCache.mainArtworkMaximumPixelSize)
+                if verified, !track.isEmpty,
+                   let version = self.fileModifiedAt(self.albumArtCacheURL(id: id, quality: quality)) {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.sessionRevision == session else { return }
+                        self.recentChecks[id] = (track, version, data.count, image.pixelWidth,
+                                                 image.pixelHeight, self.validationClock())
+                        if self.recentChecks.count > 64,
+                           let oldest = self.recentChecks.min(by: { $0.value.checked < $1.value.checked }) {
+                            self.recentChecks.removeValue(forKey: oldest.key)
+                        }
+                    }
+                }
                 message =
                     "[AlbumArtCache] saved id=\(id) quality=\(quality) " +
                     "source=\(metadata.source ?? "unknown") " +
                     "pixelSize=\(metadata.pixelWidth)x\(metadata.pixelHeight) " +
                     "bytes=\(metadata.bytes)"
             } catch {
+                self.originalChanged(id)
+                ArtworkImageCache.shared.evictOriginal(id: id, quality: quality)
                 message =
                     "[AlbumArtCache] save failed id=\(id) " +
                     "error=\(error.localizedDescription)"
@@ -2738,6 +2783,16 @@ final class AlbumArtReceiver {
 
     private func writeAlbumArtDiagnostics(id: String, quality: String, data: Data, image: UIImage) {
         guard DEBUG_ART_DIAGNOSTICS else { return }
+        let scale = Double(UIScreen.main.scale)
+        let displayed = currentCachedAlbumArtQuality
+        ArtworkImageCache.shared.performIO { [weak self] in
+            self?.exportDiagnostics(id: id, quality: quality, data: data, image: image,
+                                    screenScale: scale, currentCachedAlbumArtQuality: displayed)
+        }
+    }
+
+    private func exportDiagnostics(id: String, quality: String, data: Data, image: UIImage,
+                                   screenScale: Double, currentCachedAlbumArtQuality: String) {
         do {
             let directory = albumArtDiagnosticsDirectory()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2753,7 +2808,6 @@ final class AlbumArtReceiver {
             let keyPrefix = quality == "hq" ? "receivedHq" : "receivedPreview"
             let displayWidthPoints = 260.0
             let displayHeightPoints = 260.0
-            let screenScale = Double(UIScreen.main.scale)
             let requiredDisplayPixelsWidth = displayWidthPoints * screenScale
             let requiredDisplayPixelsHeight = displayHeightPoints * screenScale
             let upscaleRatio = image.pixelWidth > 0 ? requiredDisplayPixelsWidth / Double(image.pixelWidth) : 0.0
@@ -2789,10 +2843,9 @@ final class AlbumArtReceiver {
                 "received=\(image.pixelWidth)x\(image.pixelHeight) " +
                 "bytes=\(data.count) displayedQuality=\(currentCachedAlbumArtQuality) " +
                 "upscaleRatio=\(String(format: "%.2f", upscaleRatio))"
-            log(message)
-            consoleLog(message)
+            reportCacheValidation(message)
         } catch {
-            log("[ArtDiag-iOS] export failed id=\(id) error=\(error.localizedDescription)")
+            reportCacheValidation("[ArtDiag-iOS] export failed id=\(id) error=\(error.localizedDescription)")
         }
     }
 
@@ -2922,7 +2975,20 @@ final class AlbumArtReceiver {
         return try? JSONDecoder().decode(AlbumArtCacheMetadata.self, from: data)
     }
 
+    #if DEBUG
+    // An isolated store is required for deterministic cache mutation tests.
+    func replaceFixtureArtwork(id: String, image: UIImage?) {
+        precondition(cacheDirectory != nil)
+        if let image, let data = image.jpegData(compressionQuality: 0.8) {
+            saveAlbumArt(data, id: id, quality: "hq", image: image)
+        } else {
+            removeCachedAlbumArt(id: id, quality: "hq", reason: "fixture")
+        }
+    }
+    #endif
+
     private func albumArtCacheDirectory() -> URL {
+        if let cacheDirectory { return cacheDirectory }
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return documents.appendingPathComponent("AlbumArtCache", isDirectory: true)
     }
@@ -2987,5 +3053,128 @@ final class AlbumArtReceiver {
 
     private func notifyStateChanged() {
         onStateChanged?(self)
+    }
+}
+
+/// Serial, incremental accounting of ordinary originals only. Enhanced artwork
+/// has a separate budget. Unknown entries are never traversed or removed.
+final class OriginalArtworkStore {
+    struct Report {
+        let count, bytes, orphans, removed, failures: Int
+        let over: Bool
+        let hitRate: Double?
+    }
+    private struct Entry: Equatable {
+        let url: URL
+        let bytes: Int
+        let modified: Date
+        let inode: UInt64
+    }
+    private let directory: URL
+    private let fm = FileManager.default
+    private let maxIDs: Int
+    private let maxBytes: Int
+    private var entries: [String: [Entry]] = [:]
+    private var accessed: [String: Date] = [:]
+    private var hits = 0, reads = 0
+    private var initialized = false
+    private var reclaiming = false
+    private static let suffixes = ["", "_hq", "_preview"].flatMap { q in
+        ["jpg", "quality", "json"].map { q + "." + $0 }
+    }
+
+    init(directory: URL, maxIDs: Int = 1000, maxBytes: Int = 300_000_000) {
+        self.directory = directory
+        self.maxIDs = maxIDs
+        self.maxBytes = maxBytes
+    }
+
+    private func key(_ name: String) -> String? {
+        let prefix = String(name.prefix(64))
+        guard prefix.utf8.count == 64, prefix.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              Self.suffixes.contains(String(name.dropFirst(64))) else { return nil }
+        return prefix
+    }
+
+    private func entry(_ name: String) -> Entry? {
+        let url = directory.appendingPathComponent(name)
+        guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? NSNumber, let date = attrs[.modificationDate] as? Date,
+              let inode = attrs[.systemFileNumber] as? NSNumber else { return nil }
+        return Entry(url: url, bytes: size.intValue, modified: date, inode: inode.uint64Value)
+    }
+
+    func refresh(_ id: String) {
+        guard key(id + ".jpg") == id else { return }
+        let files = Self.suffixes.compactMap { entry(id + $0) }
+        entries[id] = files.isEmpty ? nil : files
+        if files.isEmpty { accessed[id] = nil }
+    }
+
+    private var hitRate: Double? { reads > 0 ? Double(hits) / Double(reads) : nil }
+
+    // Sample the cumulative lookup ratio without enumerating the disk index.
+    func record(_ id: String, hit: Bool) -> Double? {
+        reads += 1
+        if hit { hits += 1; accessed[id] = Date() }
+        return reads.isMultiple(of: 64) ? hitRate : nil
+    }
+
+    func audit(allowDeletion: Bool = false, batch: Int = 16,
+               recoverable: (String) -> Bool = { _ in false },
+               protected: (String) -> Bool = { _ in true },
+               invalidate: (String) -> Void = { _ in },
+               remove: (URL) throws -> Void = { try FileManager.default.removeItem(at: $0) }) throws -> Report {
+        if fm.fileExists(atPath: directory.path),
+           try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink == true {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        if !initialized {
+            entries.removeAll()
+            if fm.fileExists(atPath: directory.path) {
+                for name in try fm.contentsOfDirectory(atPath: directory.path) {
+                    guard let id = key(name), let file = entry(name) else { continue }
+                    entries[id, default: []].append(file)
+                }
+            }
+            initialized = true
+        }
+        func size(_ group: [Entry]) -> Int { group.reduce(0) { $0 + $1.bytes } }
+        var bytes = entries.values.reduce(0) { $0 + size($1) }
+        var removed = 0, failed = 0
+        func over() -> Bool { entries.count > maxIDs || bytes > maxBytes }
+        func low() -> Bool { entries.count * 10 <= maxIDs * 9 && bytes * 10 <= maxBytes * 9 }
+        if allowDeletion && (over() || reclaiming) {
+            let dates = entries.mapValues { $0.map(\.modified).max() ?? .distantPast }
+            let order = entries.keys.sorted {
+                let a = max(accessed[$0] ?? .distantPast, dates[$0] ?? .distantPast)
+                let b = max(accessed[$1] ?? .distantPast, dates[$1] ?? .distantPast)
+                return a == b ? $0 < $1 : a < b
+            }
+            for id in order {
+                if low() || removed + failed >= batch { break }
+                guard let files = entries[id], recoverable(id), !protected(id) else { continue }
+                refresh(id)
+                bytes += size(entries[id] ?? []) - size(files)
+                guard entries[id]?.count == files.count, files.allSatisfy({ entry($0.url.lastPathComponent) == $0 }),
+                      !protected(id) else { continue }
+                invalidate(id)
+                for file in files {
+                    guard !protected(id), entry(file.url.lastPathComponent) == file else { break }
+                    do { try remove(file.url) } catch { break }
+                }
+                refresh(id)
+                bytes += size(entries[id] ?? []) - size(files)
+                if entries[id] == nil { removed += 1 } else { failed += 1; initialized = false }
+            }
+            reclaiming = !low()
+        }
+        let orphans = entries.values.reduce(0) { count, files in
+            let stems = Set(files.filter { $0.url.pathExtension == "jpg" }.map { $0.url.deletingPathExtension() })
+            return count + files.filter { !stems.contains($0.url.deletingPathExtension()) }.count
+        }
+        return Report(count: entries.count, bytes: bytes, orphans: orphans, removed: removed,
+                      failures: failed, over: over(), hitRate: hitRate)
     }
 }

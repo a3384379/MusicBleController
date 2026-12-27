@@ -109,9 +109,9 @@ struct DebugToolsView: View {
                     debugRow("专辑", bleManager.album)
                     debugRow(
                         "进度",
-                        "\(format(milliseconds: bleManager.displayPositionMs)) / \(format(milliseconds: bleManager.durationMs))"
+                        "\(format(milliseconds: bleManager.playbackStore.timeline.displayPositionMs)) / \(format(milliseconds: bleManager.playbackStore.timeline.durationMs))"
                     )
-                    debugRow("音量", "\(bleManager.volumeCurrent) / \(bleManager.volumeMax)")
+                    debugRow("音量", "\(bleManager.playbackStore.volume.current) / \(bleManager.playbackStore.volume.maximum)")
                 }
             }
         }

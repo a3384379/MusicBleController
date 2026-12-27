@@ -1,10 +1,391 @@
 import Combine
+import CryptoKit
 import SwiftUI
 import UIKit
 import XCTest
 @testable import sonyMusic
 
 final class PerformanceStabilityTests: XCTestCase {
+    func testSpectrumMatchesOriginalFramesAcrossChangesInWidthSeedAndPlayback() {
+        // Columns 0, 13 and 24 from the original animation. Include a
+        // resize without a track change and a seed change without a resize.
+        let reference: [Int: [Double]] = [
+            0: [0.165109374, 0.182199723, 0.181166571],
+            1: [0.261688874, 0.253766724, 0.311715185],
+            250: [0.118000000, 0.114400000, 0.114400000],
+            300: [0.299273456, 0.237587122, 0.217639074],
+            999: [0.245201501, 0.218173981, 0.188288947],
+            1000: [0.268294478, 0.210022332, 0.174638494],
+            2371: [0.344793900, 0.515594174, 0.305349391],
+            3504: [0.223533715, 0.209398983, 0.165801430]
+        ]
+        let engine = NaturalPseudoSpectrumEngine()
+        let states: [DarkPlaybackVisualState] = [.playing, .paused, .loading, .stopped, .reconnecting]
+        let widths: [CGFloat] = [180, 304, 440, 320]
+        let tracks = ["", "first-song", "新歌", "short"]
+        var snapshot: [Double] = []
+        for i in 0..<4000 {
+            let widthIndex = (i / 250) % widths.count
+            let bars = engine.levels(
+                time: 123 + Double(i) / 20, width: widths[widthIndex],
+                state: states[(i / 67) % states.count], trackSeed: tracks[i / 1000],
+                lyricProgress: Double(i % 73) / 72,
+                wordSignature: "\(i / 40):\((i / 4) % 10)", positionMs: Int64((i % 137) * 50)
+            )
+            if i == 0 { snapshot = bars }
+            XCTAssertEqual(bars.count, [28, 36, 44, 38][widthIndex])
+            if let expected = reference[i] {
+                for (index, value) in zip([0, 13, 24], expected) {
+                    XCTAssertEqual(bars[index], value, accuracy: 1e-6, "frame \(i) bar \(index)")
+                }
+            }
+        }
+        let changed = engine.levels(time: 323, width: 320, state: .playing, trackSeed: "change",
+                                    lyricProgress: 0.3, wordSignature: "a", positionMs: 1000)
+        XCTAssertEqual(changed[0], 0.327244893, accuracy: 1e-6)
+        XCTAssertEqual(changed[13], 0.413400979, accuracy: 1e-6)
+        XCTAssertEqual(changed[24], 0.383950758, accuracy: 1e-6)
+        XCTAssertEqual(snapshot.first ?? -1, 0.165109374, accuracy: 1e-6)
+    }
+
+    private func temporaryCache() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
+        return dir
+    }
+
+    @MainActor
+    func testPreviewAndIncrementalBoundariesPreserveOpenSessionAndDurableCursor() async throws {
+        let store = PlaybackHistoryStore.shared
+        for total in [0, 1, 19, 20, 21, 199, 200, 201, 2000, 2001] {
+            await clearPlaybackHistory(store)
+            let manager = BLETestManager(automaticallyStartBluetooth: false)
+            manager.configureResponseTests()
+            defer { manager.disconnectResponseTests() }
+            let committed = expectation(description: "stats after \(total)")
+            var pages = 0
+            var heads = 0
+            var statistics = 0
+            manager.commandSenderForTesting = { [weak manager] cmd, args in
+                guard let id = args["requestId"] as? String else { return false }
+                if cmd == "GET_PLAY_HISTORY_PAGE" {
+                    heads += 1
+                    XCTAssertNil(args["beforeSessionId"])
+                    let rows = (0..<min(20, total)).map { ["sessionId": total - $0] }
+                    DispatchQueue.main.async { [weak manager] in
+                        manager?.receiveStatusForTesting(["type": "playHistoryPage", "requestId": id,
+                            "items": rows, "hasMore": total > 20,
+                            "nextBeforeSessionId": (rows.last?["sessionId"] as Any?) ?? NSNull()])
+                    }
+                } else if cmd == "GET_PLAY_HISTORY_SINCE" {
+                    guard let cursor = args["afterSessionId"] as? Int64, Int(cursor) == pages * 20,
+                          cursor <= Int64(total) else { XCTFail("unexpected preview cursor"); return false }
+                    if total > 0 { XCTAssertEqual(manager?.playbackHistorySessions.first?.sessionId, Int64(total)) }
+                    let end = min(Int(cursor) + 20, total)
+                    let rows: [[String: Any]] = (Int(cursor)..<end).map { index in
+                        var row: [String: Any] = ["sessionId": index + 1, "title": "committed"]
+                        if index + 1 < total { row["endedAt"] = 456 }
+                        return row
+                    }
+                    pages += 1
+                    DispatchQueue.main.async { [weak manager] in
+                        manager?.receiveStatusForTesting(["type": "playHistorySince", "requestId": id,
+                            "items": rows, "hasMore": end < total, "lastSessionId": end])
+                    }
+                } else if cmd == "GET_PLAY_STATS" {
+                    statistics += 1
+                    committed.fulfill()
+                }
+                return true
+            }
+            manager.syncPlaybackHistory(previewFirst: true)
+            await fulfillment(of: [committed], timeout: 10)
+            XCTAssertEqual(heads, 1)
+            XCTAssertEqual(pages, max(1, (total + 19) / 20))
+            XCTAssertEqual(statistics, 1)
+            let state = await loadPlaybackSyncState(store)
+            XCTAssertEqual(state.lastSyncedSessionId, Int64(max(total - 1, 0)))
+            let ids = manager.playbackHistorySessions.map(\.sessionId)
+            XCTAssertEqual(ids.count, min(total, PlaybackHistoryStore.maxSessions))
+            XCTAssertEqual(ids.count, Set(ids).count)
+            if total > 0 {
+                XCTAssertEqual(ids.first, Int64(total))
+                XCTAssertNil(manager.playbackHistorySessions.first?.endedAt)
+                XCTAssertEqual(manager.playbackHistorySessions.first?.title, "committed")
+            }
+        }
+        await clearPlaybackHistory(store)
+    }
+
+    @MainActor
+    func testHeadTimeoutOrderClearDisconnectAndLateResponses() async throws {
+        let store = PlaybackHistoryStore.shared
+        for scenario in ["timeout", "empty", "invalidEmpty", "order", "disconnect", "clear", "reconnect"] {
+            await clearPlaybackHistory(store)
+            let manager = BLETestManager(automaticallyStartBluetooth: false)
+            manager.configureResponseTests()
+            defer { manager.disconnectResponseTests() }
+            var pages = [String]()
+            var since = [String]()
+            var statistics = 0
+            let fallback = scenario == "timeout" ? expectation(description: "timeout fallback") : nil
+            if fallback != nil { manager.responseTimeoutForTesting = 0.2 }
+            manager.commandSenderForTesting = { cmd, args in
+                if let id = args["requestId"] as? String {
+                    if cmd == "GET_PLAY_HISTORY_PAGE" { pages.append(id) }
+                    if cmd == "GET_PLAY_HISTORY_SINCE" {
+                        XCTAssertEqual(args["afterSessionId"] as? Int64, 0)
+                        since.append(id)
+                        fallback?.fulfill()
+                    }
+                    if cmd == "GET_PLAY_STATS" { statistics += 1 }
+                }
+                return true
+            }
+            manager.syncPlaybackHistory(previewFirst: true)
+            let first = try XCTUnwrap(pages.first)
+            func page(_ id: String, _ ids: [Int], more: Bool) {
+                manager.receiveStatusForTesting(["type":"playHistoryPage", "requestId":id,
+                    "items": ids.map { ["sessionId": $0] }, "hasMore": more,
+                    "nextBeforeSessionId": (ids.last as Any?) ?? NSNull()])
+            }
+            switch scenario {
+            case "timeout":
+                if let fallback { await fulfillment(of: [fallback], timeout: 2) }
+            case "order": page(first, [1, 2], more: true)
+            case "empty", "invalidEmpty": page(first, [], more: scenario == "invalidEmpty")
+            case "reconnect":
+                manager.disconnectResponseTests()
+                manager.configureResponseTests()
+                manager.syncPlaybackHistory(previewFirst: true)
+                XCTAssertEqual(pages.count, 2)
+                page(first, [555], more: true)
+                XCTAssertTrue(manager.playbackHistorySessions.isEmpty)
+                XCTAssertTrue(since.isEmpty)
+                page(try XCTUnwrap(pages.last), [], more: false)
+            default:
+                page(first, [88], more: true)
+                XCTAssertEqual(manager.playbackHistorySessions.first?.sessionId, 88)
+                let pending = try XCTUnwrap(since.first)
+                if scenario == "clear" { manager.clearLocalPlaybackHistory() }
+                else { manager.disconnectResponseTests() }
+                manager.receiveStatusForTesting(["type": "playHistorySince", "requestId": pending,
+                    "items": [["sessionId": 999]], "hasMore": false, "lastSessionId": 999])
+            }
+            page(first, [777], more: true)
+            let state = await loadPlaybackSyncState(store)
+            let stored = await loadPlaybackHistorySessions(store)
+            XCTAssertEqual(since.count, 1, scenario)
+            XCTAssertEqual(statistics, 0, scenario)
+            XCTAssertEqual(state.lastSyncedSessionId, 0, scenario)
+            XCTAssertTrue(stored.isEmpty, scenario)
+            XCTAssertTrue(manager.playbackHistorySessions.isEmpty, scenario)
+        }
+    }
+
+    @MainActor
+    func testIncrementalHistoryBoundariesAndCompletedCursor() async throws {
+        let store = PlaybackHistoryStore.shared
+        for total in [0, 19, 20, 199, 200, 201, 2000] {
+            await clearPlaybackHistory(store)
+            let manager = BLETestManager(automaticallyStartBluetooth: false)
+            manager.configureResponseTests()
+            defer { manager.disconnectResponseTests() }
+            let finished = expectation(description: "committed history")
+            var cursors = [Int]()
+            manager.commandSenderForTesting = { cmd, args in
+                if cmd == "GET_PLAY_STATS" { finished.fulfill() }
+                guard cmd == "GET_PLAY_HISTORY_SINCE",
+                      let cursor = args["afterSessionId"] as? Int64,
+                      let id = args["requestId"] as? String else { return true }
+                let start = Int(cursor)
+                guard start == cursors.count * 20, start <= total else {
+                    XCTFail("unexpected cursor")
+                    return false
+                }
+                cursors.append(start)
+                let end = min(start + 20, total)
+                let rows = (start..<end).map { ["sessionId": $0 + 1, "endedAt": 456] }
+                DispatchQueue.main.async { [weak manager] in
+                    manager?.receiveStatusForTesting(["type": "playHistorySince", "requestId": id,
+                        "items": rows, "hasMore": end < total, "lastSessionId": end])
+                }
+                return true
+            }
+            manager.syncPlaybackHistory()
+            await fulfillment(of: [finished], timeout: 10)
+            XCTAssertEqual(cursors.count, max(1, (total + 19) / 20))
+            let checkpoint = await loadPlaybackSyncState(store)
+            XCTAssertEqual(checkpoint.lastSyncedSessionId, Int64(total))
+            XCTAssertEqual(manager.playbackHistorySessions.count, total)
+        }
+        await clearPlaybackHistory(store)
+    }
+
+    @MainActor
+    func testInterruptedHistoryErrorRejectsStaleIDAndWrongType() throws {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var id = ""
+        manager.commandSenderForTesting = { cmd, args in
+            if cmd == "GET_PLAY_HISTORY_SINCE" { id = args["requestId"] as? String ?? "" }
+            return true
+        }
+        manager.syncPlaybackHistory()
+        XCTAssertFalse(id.isEmpty)
+        manager.sendNext()
+        for (request, kind) in [("old", "playHistorySince"), (id, "playStats")] {
+            manager.receiveStatusForTesting(["type": "playHistoryError", "requestId": request, "responseType": kind])
+            XCTAssertTrue(manager.isPlaybackHistorySyncing)
+        }
+        manager.receiveStatusForTesting(["type": "playHistoryError", "requestId": id, "responseType": "playHistorySince"])
+        XCTAssertFalse(manager.isPlaybackHistorySyncing)
+    }
+
+    @MainActor
+    func testCompletedHistoryPagesSurviveDisconnectAndClearWinsAgainstQueuedCommit() async throws {
+        let store = PlaybackHistoryStore.shared
+        await clearPlaybackHistory(store)
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var request: [String: Any] = [:]
+        manager.commandSenderForTesting = { _, fields in request = fields; return true }
+        manager.syncPlaybackHistory()
+        for page in 0..<9 {
+            let id = try XCTUnwrap(request["requestId"] as? String)
+            let rows = (1...20).map { ["sessionId": page * 20 + $0, "endedAt": 123] }
+            manager.receiveStatusForTesting(["type": "playHistorySince", "items": rows, "requestId": id,
+                "lastSessionId": (page + 1) * 20, "hasMore": true])
+        }
+        manager.disconnectResponseTests()
+        let saved = await loadPlaybackSyncState(store)
+        XCTAssertEqual(saved.lastSyncedSessionId, 180)
+        manager.configureResponseTests()
+        manager.syncPlaybackHistory()
+        XCTAssertEqual(request["afterSessionId"] as? Int64, 180)
+        let id = try XCTUnwrap(request["requestId"] as? String)
+        manager.receiveStatusForTesting(["type": "playHistorySince", "items": [["sessionId": 181, "endedAt": 124]],
+                                         "requestId": id, "lastSessionId": 181, "hasMore": false])
+        manager.clearLocalPlaybackHistory()
+        let rows = await loadPlaybackHistorySessions(store)
+        let cleared = await loadPlaybackSyncState(store)
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertEqual(cleared.lastSyncedSessionId, 0)
+        XCTAssertTrue(manager.playbackHistorySessions.isEmpty)
+    }
+
+    func testEnhancedFileCountAndEqualTimestampEviction() throws {
+        let root = try temporaryCache()
+        let cache = ArtworkEnhancementManager(storageRoot: root)
+        for n in 0...500 {
+            let url = root.appendingPathComponent(String(format: "%03d.jpg", n))
+            try Data([1]).write(to: url)
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1000)],
+                                                   ofItemAtPath: url.path)
+            if n >= 498 {
+                let result = try XCTUnwrap(cache.cleanupCache(protectedCacheKey: "000"))
+                XCTAssertEqual(result.files, min(500, n + 1))
+            }
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent("000.jpg").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("001.jpg").path))
+    }
+
+    func testUnreadableCheckpointPreservesReadableRowsAndRejectsCorruptHistory() async throws {
+        let dir = try temporaryCache()
+        let store = PlaybackHistoryStore(storageRoot: dir)
+        let row = makePlaybackHistorySession(id: 51, title: "Saved")
+        _ = await mergePlaybackHistory(store, sessions: [row])
+        let bad = Data("invalid".utf8)
+        try bad.write(to: dir.appendingPathComponent("sync_state.json"))
+        let snapshot = await withCheckedContinuation { c in store.loadSnapshot { c.resume(returning: $0) } }
+        XCTAssertEqual(snapshot?.0, [row])
+        XCTAssertNil(snapshot?.1)
+        let url = dir.appendingPathComponent("sessions.json")
+        try bad.write(to: url)
+        let reopened = PlaybackHistoryStore(storageRoot: dir)
+        let unreadable = await withCheckedContinuation { c in reopened.loadSnapshot { c.resume(returning: $0) } }
+        XCTAssertNil(unreadable)
+        let failed = expectation(description: "no overwrite")
+        reopened.mergeSessions([row], checkpoint: 51, onFailure: { failed.fulfill() }) { _ in XCTFail() }
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(try Data(contentsOf: url), bad)
+    }
+
+    func testHistoryCheckpointFailureAllowsIdempotentRetry() async throws {
+        let dir = try temporaryCache()
+        let store = PlaybackHistoryStore(storageRoot: dir)
+        let row = makePlaybackHistorySession(id: 42, title: "Saved")
+        let url = dir.appendingPathComponent("sync_state.json")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let failed = expectation(description: "write failed")
+        store.mergeSessions([row], checkpoint: 42, onFailure: { failed.fulfill() }) { _ in XCTFail() }
+        await fulfillment(of: [failed], timeout: 2)
+        let rows = await loadPlaybackHistorySessions(store)
+        XCTAssertEqual(rows, [row])
+        try FileManager.default.removeItem(at: url)
+        let saved = expectation(description: "retry")
+        store.mergeSessions([row], checkpoint: 42, onFailure: { XCTFail() }) { result in
+            XCTAssertEqual(result, [row])
+            saved.fulfill()
+        }
+        await fulfillment(of: [saved], timeout: 2)
+        let checkpoint = await loadPlaybackSyncState(store)
+        XCTAssertEqual(checkpoint.lastSyncedSessionId, 42)
+    }
+
+    func testEnhancedCacheProtectsCurrentVersionRepairsOrphansAndHonorsByteLimit() async throws {
+        let dir = try temporaryCache()
+        let manager = ArtworkEnhancementManager(storageRoot: dir)
+        let fm = FileManager.default
+        func hash(_ id: String) -> String {
+            SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let old = hash("old")
+        let live = hash("live")
+        func pointer(_ id: String, _ key: String) throws -> URL {
+            let url = dir.appendingPathComponent(hash(id) + "_latest_v1.json")
+            let meta: [String: Any] = ["artworkId": id, "cacheKey": key, "sourceHash": "s",
+                "algorithmVersion": "v", "targetPixelSize": 1, "sharpness": 0.2, "sourcePixelWidth": 1,
+                "sourcePixelHeight": 1, "enhancedPixelWidth": 1, "enhancedPixelHeight": 1, "bytes": 1,
+                "format": "jpg", "sha256": "s", "processingTimeMs": 1, "edgeSharpnessOriginal": 0,
+                "edgeSharpnessEnhanced": 0, "edgeGainPercent": 0, "shouldAutoDisplay": true, "createdAt": 1]
+            let data = try JSONSerialization.data(withJSONObject: meta)
+            try data.write(to: url)
+            try data.write(to: dir.appendingPathComponent(key + ".json"))
+            return url
+        }
+        let orphan = try pointer("missing", hash("missing"))
+        _ = try pointer("same", old)
+        let latest = try pointer("same", live)
+        let large = dir.appendingPathComponent(old + ".jpg")
+        try Data([1]).write(to: large)
+        let file = try FileHandle(forWritingTo: large)
+        try file.truncate(atOffset: 300_000_000)
+        try file.close()
+        try Data([1]).write(to: dir.appendingPathComponent(live + ".jpg"))
+        let stats = try XCTUnwrap(manager.cleanupCache(protectedCacheKey: live))
+        XCTAssertEqual(stats.files, 1)
+        XCTAssertEqual(stats.bytes, 1)
+        XCTAssertFalse(fm.fileExists(atPath: large.path))
+        manager.repairLatestPointers()
+        XCTAssertFalse(fm.fileExists(atPath: orphan.path))
+        XCTAssertTrue(fm.fileExists(atPath: latest.path))
+        let done = expectation(description: "concurrent stats")
+        done.expectedFulfillmentCount = 8
+        for _ in 0..<8 {
+            manager.loadCacheStats { count, bytes in
+                XCTAssertEqual(count, 1)
+                XCTAssertEqual(bytes, 1)
+                done.fulfill()
+            }
+        }
+        await fulfillment(of: [done], timeout: 3)
+    }
+
     @MainActor
     func testPrimaryIOSSurfacesRenderRepresentativeStates() {
         let manager = BLETestManager()
@@ -757,6 +1138,88 @@ final class PerformanceStabilityTests: XCTestCase {
         XCTAssertNil(removed)
     }
 
+    @MainActor
+    func testLyricsMemoryHitBypassesStalledDiskAndObsoleteReadCannotUndoSaveOrRemove() async throws {
+        let dir = try temporaryCache()
+        let before = Date().addingTimeInterval(-10)
+        let seed = FullLyricsCacheStore(directoryURL: dir)
+        seed.save(makeFullLyricsCacheEntry(trackId: "replace", savedAt: before))
+        seed.save(makeFullLyricsCacheEntry(trackId: "delete", savedAt: before))
+        _ = await loadLyricsCache(seed, trackId: "drain", title: "Song", artist: "Artist", now: Date())
+        let store = FullLyricsCacheStore(directoryURL: dir)
+        let release = DispatchSemaphore(value: 0)
+        let started = expectation(description: "disk stalled")
+        store.onDiskQueueForTesting {
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        await fulfillment(of: [started], timeout: 2)
+        let replacement = makeFullLyricsCacheEntry(trackId: "replace", savedAt: Date())
+        let overlapped = expectation(description: "overlapped reads")
+        overlapped.expectedFulfillmentCount = 2
+        store.load(trackId: "replace", title: "Song", artist: "Artist") { value in
+            XCTAssertEqual(value, replacement)
+            overlapped.fulfill()
+        }
+        store.load(trackId: "delete", title: "Song", artist: "Artist") { value in
+            XCTAssertNil(value)
+            overlapped.fulfill()
+        }
+        store.remove(trackId: "delete")
+        store.save(preparing: {
+            XCTAssertFalse(Thread.isMainThread)
+            return FullLyricsCacheStore.Record(checking: replacement)
+        })
+        let memoryHit = expectation(description: "memory hit independent of disk")
+        store.load(trackId: "replace", title: "Song", artist: "Artist") { value in
+            XCTAssertTrue(Thread.isMainThread)
+            XCTAssertEqual(value, replacement)
+            memoryHit.fulfill()
+        }
+        await fulfillment(of: [memoryHit], timeout: 1)
+        release.signal()
+        await fulfillment(of: [overlapped], timeout: 2)
+        let removed = await loadLyricsCache(store, trackId: "delete", title: "Song", artist: "Artist", now: Date())
+        XCTAssertNil(removed)
+        let persisted = await loadLyricsCache(FullLyricsCacheStore(directoryURL: dir), trackId: "replace",
+                                               title: "Song", artist: "Artist", now: Date())
+        XCTAssertEqual(persisted?.savedAt, replacement.savedAt)
+    }
+
+    @MainActor
+    func testColdAndHotLyricsRecordsValidateDiskPayloadOnceAndRetainNoFalseDescriptor() async throws {
+        let dir = try temporaryCache()
+        let source = makeFullLyricsCacheEntry(trackId: "cache", savedAt: Date())
+        let descriptor = FullLyricsCacheValidationDescriptor(fingerprint: String(repeating: "1a", count: 12),
+            schemaVersion: 1, lineCount: 1, translationLineCount: 1, romanizationLineCount: 1)
+        let writer = FullLyricsCacheStore(directoryURL: dir)
+        let snapshot = FullLyricsCacheStore.Record(trackId: "cache", title: source.title, artist: source.artist,
+            album: source.album, lines: source.lines, savedAt: source.savedAt, candidate: descriptor)
+        writer.save(snapshot.entry)
+        _ = await loadLyricsCache(writer, trackId: "drain", title: "Song", artist: "Artist", now: Date())
+        func read(_ store: FullLyricsCacheStore) async -> FullLyricsCacheStore.Record? {
+            await withCheckedContinuation { callback in
+                store.loadRecord(trackId: "cache", title: "Song", artist: "Artist") {
+                    callback.resume(returning: $0)
+                }
+            }
+        }
+        let reader = FullLyricsCacheStore(directoryURL: dir)
+        let first = await read(reader)
+        let next = await read(reader)
+        XCTAssertTrue(first === next)
+        XCTAssertEqual(first?.descriptor, descriptor)
+        XCTAssertEqual(first?.entry.validationDescriptor, descriptor)
+        let file = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: dir,
+            includingPropertiesForKeys: nil).first { $0.pathExtension == "json" })
+        let encoded = try String(contentsOf: file, encoding: .utf8)
+        let corrupted = encoded.replacingOccurrences(of: "\"line\"", with: "\"replacement\"")
+        XCTAssertNotEqual(encoded, corrupted)
+        try corrupted.write(to: file, atomically: true, encoding: .utf8)
+        let damaged = await read(FullLyricsCacheStore(directoryURL: dir))
+        XCTAssertNil(damaged?.descriptor)
+    }
+
     func testFullLyricsCacheEstimatedCostForEmptyAndOriginalOnlyLyrics() {
         let empty = makeFullLyricsCacheEntry(lines: [])
         XCTAssertEqual(FullLyricsCacheStore.estimatedCost(empty), 0)
@@ -879,6 +1342,124 @@ final class PerformanceStabilityTests: XCTestCase {
         XCTAssertFalse(result.messages.isEmpty)
         XCTAssertTrue(result.messages.first?.contains("LiveArtwork") == true)
         LiveActivityArtworkStore.shared.removeAll()
+    }
+
+    @MainActor
+    func testColdHistoryWaitsForCursorAndSavesInterruptedPages() async throws {
+        let store = PlaybackHistoryStore.shared
+        await clearPlaybackHistory(store)
+        let rows = (1...2000).map { makePlaybackHistorySession(id: Int64($0), title: "Old") }
+        _ = await mergePlaybackHistory(store, sessions: rows)
+        store.saveSyncState(PlaybackHistorySyncState(lastSyncedSessionId: 2000))
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var pages: [[String: Any]] = []
+        let started = expectation(description: "first request after hydration")
+        manager.commandSenderForTesting = { cmd, args in
+            if cmd == "GET_PLAY_HISTORY_SINCE" {
+                pages.append(args)
+                if pages.count == 1 { started.fulfill() }
+            }
+            return true
+        }
+        manager.loadCachedPlaybackHistory()
+        manager.loadCachedPlaybackHistory()
+        manager.syncPlaybackHistory()
+        XCTAssertTrue(pages.isEmpty)
+        await fulfillment(of: [started], timeout: 5)
+        for first in stride(from: 2001, through: 2161, by: 20) {
+            let request = try XCTUnwrap(pages.last)
+            XCTAssertEqual(request["afterSessionId"] as? Int64, Int64(first - 1))
+            let id = try XCTUnwrap(request["requestId"] as? String)
+            let items: [[String: Any]] = (first..<(first + 20)).map { number in
+                if number == 2180 { return ["sessionId": number] }
+                return ["sessionId": number, "endedAt": 1234]
+            }
+            manager.receiveStatusForTesting(["type": "playHistorySince", "requestId": id,
+                "items": items, "hasMore": true, "lastSessionId": first + 19])
+        }
+        XCTAssertEqual(pages.count, 10)
+        XCTAssertEqual(pages.last?["afterSessionId"] as? Int64, 2180)
+        manager.disconnectResponseTests()
+        let saved = await loadPlaybackHistorySessions(store)
+        let checkpoint = await loadPlaybackSyncState(store)
+        XCTAssertEqual(saved.first?.sessionId, 2180)
+        XCTAssertEqual(checkpoint.lastSyncedSessionId, 2179)
+        manager.configureResponseTests()
+        manager.syncPlaybackHistory()
+        XCTAssertEqual(pages.last?["afterSessionId"] as? Int64, 2179)
+        await clearPlaybackHistory(store)
+    }
+
+    @MainActor
+    func testHistoryBrowsingBeyondRecentCache() async throws {
+        let store = PlaybackHistoryStore.shared
+        await clearPlaybackHistory(store)
+        let rows = (11...2010).map { makePlaybackHistorySession(id: Int64($0), title: "Row") }
+        _ = await mergePlaybackHistory(store, sessions: rows)
+        store.saveSyncState(PlaybackHistorySyncState(lastSyncedSessionId: 2010))
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        manager.loadCachedPlaybackHistory()
+        let loaded = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            manager.playbackHistorySessions.count == 2000
+        }, object: nil)
+        await fulfillment(of: [loaded], timeout: 3)
+        var requests: [[String: Any]] = []
+        manager.commandSenderForTesting = { _, payload in requests.append(payload); return true }
+        manager.loadMorePlaybackHistory()
+        XCTAssertEqual(requests.last?["beforeSessionId"] as? Int64, 11)
+        let requestID = try XCTUnwrap(requests.last?["requestId"] as? String)
+        manager.receiveStatusForTesting(["type": "playHistoryPage", "requestId": requestID,
+            "items": [["sessionId": 10]], "hasMore": true, "nextBeforeSessionId": 10])
+        XCTAssertEqual(manager.playbackHistorySessions.last?.sessionId, 10)
+        XCTAssertEqual(manager.playbackHistorySessions.count, 2000)
+        manager.loadMorePlaybackHistory()
+        XCTAssertEqual(requests.last?["beforeSessionId"] as? Int64, 10)
+        let cached = await loadPlaybackHistorySessions(store)
+        XCTAssertEqual(cached.first?.sessionId, 2010)
+        XCTAssertEqual(cached.last?.sessionId, 11)
+        let olderID = try XCTUnwrap(requests.last?["requestId"] as? String)
+        manager.receiveStatusForTesting(["type": "playHistoryPage", "requestId": olderID,
+            "items": [["sessionId": 9]], "hasMore": true, "nextBeforeSessionId": 9])
+        let committed = expectation(description: "recent sync while reading an older page")
+        manager.commandSenderForTesting = { command, payload in
+            requests.append(payload)
+            if command == "GET_PLAY_STATS" { committed.fulfill() }
+            return true
+        }
+        manager.syncPlaybackHistory(previewFirst: true)
+        XCTAssertEqual(requests.last?["afterSessionId"] as? Int64, 2010)
+        let syncID = try XCTUnwrap(requests.last?["requestId"] as? String)
+        manager.receiveStatusForTesting(["type": "playHistorySince", "requestId": syncID,
+            "items": [["sessionId": 2011, "endedAt": 456]], "hasMore": false, "lastSessionId": 2011])
+        await fulfillment(of: [committed], timeout: 3)
+        XCTAssertEqual(manager.playbackHistorySessions.last?.sessionId, 9)
+        let updated = await loadPlaybackHistorySessions(store)
+        XCTAssertEqual(updated.first?.sessionId, 2011)
+        XCTAssertEqual(updated.last?.sessionId, 12)
+        let state = await loadPlaybackSyncState(store)
+        XCTAssertEqual(state.lastSyncedSessionId, 2011)
+        await clearPlaybackHistory(store)
+    }
+
+    func testEnhancementCancellationDuringWork() async {
+        let manager = ArtworkEnhancementManager.shared
+        let id = UUID().uuidString
+        let finished = expectation(description: "cancelled during enhancement")
+        let request = ArtworkEnhancementRequest(artworkId: id, sourceData: Data(),
+            sourcePixelWidth: 240, sourcePixelHeight: 240, targetPixelSize: 560,
+            sharpness: 0.3, screenScale: 2)
+        manager.enhance(request: request, logger: { message in
+            if message.contains("request id=") { manager.cancel(artworkId: id) }
+        }, completion: { result in
+            if case .failure(ArtworkEnhancementManager.EnhancementError.cancelled) = result {
+                finished.fulfill()
+            } else { XCTFail("Stale enhancement continued") }
+        })
+        await fulfillment(of: [finished], timeout: 5)
     }
 
     func testPlaybackHistoryStoreRoundTripAndDeduplication() async {
@@ -1016,7 +1597,15 @@ final class PerformanceStabilityTests: XCTestCase {
             savedAt: now
         )
         store.save(snapshot)
-        try await Task.sleep(nanoseconds: 450_000_000)
+        // The debounce starts on the store's utility queue. Wait for the atomic
+        // write in this test's empty directory before reading the snapshot once.
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !FileManager.default.fileExists(atPath: fileURL.path) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Snapshot was never persisted")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         let loaded = await loadLastNowPlaying(store, now: now)
         XCTAssertEqual(loaded, snapshot)
 
@@ -1110,6 +1699,162 @@ final class PerformanceStabilityTests: XCTestCase {
                 systemIsReconnecting: false
             )
         )
+    }
+
+    @MainActor
+    func testWordEventsPublishCoherentPositionsAndKeepCountersOutOfGlobalRefresh() {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureLyricsForTesting(entry: makeFullLyricsCacheEntry(trackId: "song", savedAt: Date()))
+        defer { manager.disconnectResponseTests() }
+        manager.receiveStatusForTesting(["type": "playbackState", "playing": false,
+                                        "duration": 120_000, "position": 0])
+        func word(_ seq: Int, track: String = "song") {
+            manager.receiveStatusForTesting(["type": "currentWord", "trackId": track,
+                "generation": 7, "seq": seq, "line": 0, "word": seq, "position": seq * 50])
+        }
+        var live = [BLELyricsViewState]()
+        var positions = [BLEPlaybackViewState]()
+        let lyricSubscription = manager.lyricsStateModel.$value.dropFirst().sink { live.append($0) }
+        let positionSubscription = manager.playbackStateModel.$value.dropFirst().sink { positions.append($0) }
+        defer { lyricSubscription.cancel(); positionSubscription.cancel() }
+        word(1)
+        XCTAssertEqual(live.count, 1)
+        XCTAssertEqual(live.first?.currentWordLineIndex, 0)
+        XCTAssertEqual(live.first?.currentWordIndex, 1)
+        XCTAssertEqual(live.first?.lyric, "line")
+        var global = 0
+        let subscription = manager.objectWillChange.sink { global += 1 }
+        defer { subscription.cancel() }
+        for seq in 2...40 { word(seq) }
+        XCTAssertEqual(manager.currentWordPushCount, 40)
+        XCTAssertEqual(live.count, 40)
+        XCTAssertEqual(positions.count, 40)
+        XCTAssertEqual(positions.map(\.positionMs), (1...40).map { Int64($0 * 50) })
+        XCTAssertTrue(positions.allSatisfy {
+            $0.positionMs == $0.displayPositionMs && $0.positionMs == $0.seekPositionMs
+        })
+        XCTAssertEqual(manager.playbackStore.timeline.displayPositionMs, 2_000)
+        XCTAssertEqual(manager.lyricsStore.live.currentWordIndex, 40)
+        XCTAssertEqual(global, 0)
+        word(40)
+        word(41, track: "old")
+        XCTAssertEqual(manager.currentWordDropCount, 2)
+        XCTAssertEqual(live.count, 40)
+        XCTAssertEqual(positions.count, 40)
+
+        manager.beginSeeking()
+        manager.updateSeekPosition(30_000)
+        word(42)
+        XCTAssertEqual(manager.playbackStore.timeline.seekPositionMs, 30_000)
+        XCTAssertEqual(manager.lyricsStore.live.currentWordIndex, 42)
+        manager.finishSeeking()
+        XCTAssertFalse(manager.playbackStore.timeline.isSeeking)
+        XCTAssertEqual(manager.playbackStore.timeline.displayPositionMs, 30_000)
+    }
+
+    @MainActor
+    func testStatusBurstMaintainsSequenceAndNotifyGapWithoutRebuildingUI() {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        manager.receiveStatusForTesting(["type": "clientCapabilitiesAck", "protocolVersion": 3,
+                                         "sid": "session", "f2": 0, "f3": 1])
+        let first = Date(timeIntervalSince1970: 1_700_000_000)
+        manager.markStatusForTesting(type: "link", at: first)
+        manager.markStatusForTesting(type: "link", at: first.addingTimeInterval(2))
+        var changes = 0
+        let subscription = manager.objectWillChange.sink { changes += 1 }
+        defer { subscription.cancel() }
+        for seq in 1...362 {
+            manager.markStatusForTesting(type: "lyricSecondaryPart",
+                at: first.addingTimeInterval(2 + Double(seq) * 0.01))
+            manager.receiveStatusForTesting(["type": "link", "sid": "session", "es": seq])
+        }
+        XCTAssertEqual(manager.lastServerEventSequence, 362)
+        XCTAssertEqual(manager.connectionHealthMaxNotifyGapMs, 2_000)
+        XCTAssertEqual(changes, 0)
+        manager.markStatusForTesting(type: "link", at: first.addingTimeInterval(9))
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(Double(manager.connectionHealthMaxNotifyGapMs), 3380, accuracy: 1)
+    }
+
+    func testHighVolumeLogsSkipPayloadAndKeepInvalidJSONDiagnostics() {
+        let data = Data("payload".utf8)
+        for type in ["lyricSecondaryPart", "currentWord", "link", "albumArtChunk",
+                     "trackInfoChunk", "historyPayloadChunk", "fullLyricsChunk"] {
+            XCTAssertNil(BLETestManager.statusLogText(data, type: type))
+        }
+        XCTAssertEqual(BLETestManager.statusLogText(data, type: "commandError"), "payload")
+        XCTAssertEqual(BLETestManager.statusLogText(data, type: nil), "payload")
+        XCTAssertNil(BLETestManager.statusLogText(Data([0xff]), type: nil))
+    }
+
+    func testKaraokeCachedProgressMatchesLegacyUnicodeFallbackAndTiming() {
+        let cache = KaraokeHighlightCache()
+        var seed: UInt64 = 751
+        func next(_ n: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Int((seed >> 32) % UInt64(n))
+        }
+        let pieces = ["", "a", " ", "再", "再", "e\u{301}", "🚲", "👩🏽‍🚀", "🎵", "!", "unmatched", "\n"]
+        for sample in 0..<240 {
+            let tokens = (0..<next(15)).map { _ in pieces[next(pieces.count)] }
+            let text = sample % 3 == 0 ? "再 再 再 👩🏽‍🚀" : tokens.joined(separator: sample % 2 == 0 ? "" : " ")
+            let words = tokens.enumerated().map { index, token in
+                LyricWord(id: index, startMs: Int64(index * 120 + next(220) - 80),
+                          durationMs: Int64(next(210) - 20),
+                          text: next(4) == 0 ? pieces[next(pieces.count)] : token)
+            }
+            for position: Int64? in [nil, -100, 0, 110, 250, 410, 610, 940, 1600, 5000] {
+                let lookAhead = Int64(next(200) - 30)
+                let fallback = Double(next(140) - 20) / 100
+                let reference = BaselineKaraokeResolver.resolve(text: text, words: words, positionMs: position,
+                    fallbackProgress: fallback, lookAheadMs: lookAhead)
+                XCTAssertEqual(KaraokeHighlightResolver.resolve(text: text, words: words, positionMs: position,
+                    fallbackProgress: fallback, lookAheadMs: lookAhead), reference)
+                XCTAssertEqual(cache.progress(text: text, words: words, positionMs: position,
+                    fallbackProgress: fallback, lookAheadMs: lookAhead), reference.normalizedProgress)
+            }
+        }
+        let overflow = [LyricWord(id: 0, startMs: .min, durationMs: 1, text: "再")]
+        XCTAssertEqual(cache.progress(text: "再", words: overflow, positionMs: .max,
+                                      fallbackProgress: 0, lookAheadMs: 500), 1)
+        XCTAssertEqual(cache.progress(text: "再", words: [], positionMs: nil, fallbackProgress: .nan), 0)
+    }
+
+    func testPairedKaraokeProgressCPU() {
+        let lines = (0..<100).map { index -> (String, [LyricWord]) in
+            let tokens = ["逐", "字", "亮", "起", " ", "lyrics", " 👩🏽‍🚀", "短", "句", "再", "再", String(index)]
+            let words = tokens.enumerated().map { word, token in
+                LyricWord(id: word, startMs: Int64(word * 300), durationMs: 270, text: token)
+            }
+            return (tokens.joined(), words)
+        }
+        func run(cached: Bool) -> (UInt64, Double) {
+            let start = DispatchTime.now().uptimeNanoseconds
+            let cache = KaraokeHighlightCache()
+            var checksum = 0.0
+            for (text, words) in lines {
+                for tick in 0..<40 {
+                    let position = Int64(tick * 90)
+                    checksum += cached
+                        ? cache.progress(text: text, words: words, positionMs: position,
+                                         fallbackProgress: 0, lookAheadMs: 90)
+                        : BaselineKaraokeResolver.resolve(text: text, words: words, positionMs: position,
+                            fallbackProgress: 0, lookAheadMs: 90).normalizedProgress
+                }
+            }
+            return (DispatchTime.now().uptimeNanoseconds - start, checksum)
+        }
+        for round in -3..<30 {
+            let first = run(cached: round.isMultiple(of: 2))
+            let second = run(cached: !round.isMultiple(of: 2))
+            let (baseline, cached) = round.isMultiple(of: 2) ? (second, first) : (first, second)
+            XCTAssertEqual(baseline.1, cached.1)
+            if round >= 0 {
+                print(#"BENCH_KARAOKE {"round":\#(round),"ticks":4000,"beforeNs":\#(baseline.0),"afterNs":\#(cached.0),"checksum":\#(cached.1)}"#)
+            }
+        }
     }
 
     func testKaraokeHighlightUsesWordDurationWithinWord() {
@@ -1655,6 +2400,182 @@ final class PerformanceStabilityTests: XCTestCase {
         )
     }
 
+    func testVolumeReleaseRequiresWriteSuccessAndMatchingEchoInEitherOrder() {
+        for earlyEcho in [true, false] {
+            var volume = VolumeInteraction()
+            volume.receive(current: 3, maximum: 15, nowMs: 0)
+            volume.begin()
+            XCTAssertTrue(volume.drag(6.1, nowMs: 10))
+            XCTAssertFalse(volume.drag(6.3, nowMs: 11))
+            XCTAssertEqual(volume.next(nowMs: 11, busy: false), .send(.init(value: 6, final: false, createdMs: 10)))
+            volume.started(seq: 1, value: 6, nowMs: 11)
+            if earlyEcho { volume.receive(current: 6, maximum: 15, nowMs: 12) }
+            volume.finish(nowMs: 15)
+            XCTAssertEqual(volume.next(nowMs: 15, busy: false), .none)
+            volume.completed(seq: 99, success: true)
+            XCTAssertEqual(volume.inFlight, 1)
+            volume.completed(seq: 1, success: true)
+            if !earlyEcho {
+                XCTAssertEqual(volume.next(nowMs: 20, busy: false), .wait(111))
+                volume.receive(current: 6, maximum: 15, nowMs: 22)
+            }
+            XCTAssertEqual(volume.next(nowMs: 200, busy: false), .none)
+            XCTAssertNil(volume.pending)
+            XCTAssertEqual(volume.view.current, 6)
+        }
+    }
+
+    func testVolumeReleaseRetriesRejectedOrUnconfirmedPreviewAndExpiresStaleFeedback() {
+        for success in [true, false] {
+            var volume = VolumeInteraction()
+            volume.receive(current: 4, maximum: 15, nowMs: 0)
+            volume.drag(7, nowMs: 10)
+            _ = volume.next(nowMs: 10, busy: false)
+            volume.started(seq: 1, value: 7, nowMs: 10)
+            volume.completed(seq: 1, success: success)
+            volume.finish(nowMs: 16)
+            if success { XCTAssertEqual(volume.next(nowMs: 16, busy: false), .wait(114)) }
+            let sentAt: Int64 = success ? 130 : 16
+            XCTAssertEqual(volume.next(nowMs: sentAt, busy: false), .send(.init(value: 7, final: true, createdMs: 16)))
+            volume.started(seq: 2, value: 7, nowMs: sentAt)
+            volume.receive(current: 3, maximum: 15, nowMs: 150)
+            volume.receive(current: 5, maximum: 15, nowMs: 240)
+            volume.expireHold(nowMs: 665)
+            XCTAssertEqual(volume.view.current, 7)
+            volume.expireHold(nowMs: 666)
+            XCTAssertEqual(volume.view.current, 5)
+            XCTAssertNil(volume.holdUntilMs)
+        }
+    }
+
+    func testVolumeOnlyLatestTargetSurvivesBusyQueueAndRangeChangesEndDrag() {
+        var volume = VolumeInteraction()
+        volume.receive(current: 5, maximum: 30, nowMs: 0)
+        XCTAssertFalse(volume.drag(.nan, nowMs: 0))
+        for value in 6...28 {
+            volume.drag(Double(value), nowMs: Int64(value))
+            XCTAssertEqual(volume.next(nowMs: Int64(value), busy: true), .none)
+        }
+        volume.finish(nowMs: 35)
+        XCTAssertEqual(volume.next(nowMs: 40, busy: false), .send(.init(value: 28, final: true, createdMs: 35)))
+        volume.drag(9, nowMs: 45)
+        XCTAssertEqual(volume.next(nowMs: 1_046, busy: false), .none)
+        volume.receive(current: 12, maximum: 10, nowMs: 1_047)
+        XCTAssertFalse(volume.view.isSeeking)
+        XCTAssertEqual(volume.view.current, 10)
+        volume.finish(nowMs: 1_048)
+        XCTAssertEqual(volume.next(nowMs: 1_050, busy: false), .none)
+    }
+
+    func testVolumeCancellationRetainsTheInFlightWriteAndOnlyDropsTheNewPreview() {
+        var volume = VolumeInteraction()
+        volume.receive(current: 3, maximum: 15, nowMs: 0)
+        volume.begin()
+        XCTAssertTrue(volume.drag(6, nowMs: 1))
+        XCTAssertEqual(volume.next(nowMs: 1, busy: false), .send(.init(value: 6, final: false, createdMs: 1)))
+        volume.started(seq: 7, value: 6, nowMs: 1)
+        XCTAssertTrue(volume.drag(11, nowMs: 2))
+        volume.receive(current: 6, maximum: 15, nowMs: 3)
+        volume.cancel()
+        volume.finish(nowMs: 4)
+        XCTAssertFalse(volume.view.isSeeking)
+        XCTAssertEqual(volume.inFlight, 7)
+        XCTAssertNil(volume.pending)
+        XCTAssertEqual(volume.view.seekValue, 6)
+        volume.completed(seq: 7, success: true)
+        XCTAssertEqual(volume.next(nowMs: 132, busy: false), .none)
+        volume.begin()
+        XCTAssertTrue(volume.drag(10, nowMs: 133))
+        volume.finish(nowMs: 134)
+        let pending = volume.pending
+        volume.begin()
+        volume.cancel()
+        XCTAssertEqual(volume.pending, pending, "Cancelling a touch with no change must preserve the previous release")
+        XCTAssertEqual(volume.view.current, 10)
+        volume.expireHold(nowMs: 785)
+        XCTAssertEqual(volume.view.current, 6)
+    }
+
+    @MainActor
+    func testInterruptedSeekAndVolumeReturnToDeviceValuesWithoutFinalCommands() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var writes: [String] = []
+        manager.commandSenderForTesting = { command, _ in
+            if command == "SEEK_TO" || command == "SET_VOLUME" { writes.append(command) }
+            return true
+        }
+        manager.receiveStatusForTesting(["type": "playbackState", "playing": false,
+                                         "duration": 60_000, "position": 1_000])
+        manager.receiveStatusForTesting(["type": "volumeState", "current": 3, "max": 15])
+        manager.beginSeeking()
+        manager.updateSeekPosition(30_000)
+        manager.updateSeekPosition(.nan)
+        XCTAssertEqual(manager.seekPositionMs, 30_000)
+        manager.beginVolumeSeeking()
+        manager.updateVolumeSeekValue(7)
+        manager.updateVolumeSeekValue(12)
+        manager.cancelVolumeSeeking()
+        XCTAssertTrue(manager.isSeeking)
+        manager.finishVolumeSeeking()
+        manager.cancelSeeking()
+        manager.finishSeeking()
+        XCTAssertFalse(manager.isSeeking)
+        XCTAssertFalse(manager.isVolumeSeeking)
+        XCTAssertEqual(manager.displayPositionMs, 1_000)
+        XCTAssertEqual(manager.seekPositionMs, 1_000)
+        XCTAssertEqual(manager.volumeSeekValue, 3)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(writes, ["SET_VOLUME"], "Only the already issued preview may survive interruption")
+        manager.receiveStatusForTesting(["type": "volumeState", "current": 7, "max": 15])
+        XCTAssertEqual(manager.volumeSeekValue, 7)
+    }
+
+    @MainActor
+    func testVolumeCommandsCoalesceAndOldCallbacksCannotBlockReconnect() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var values: [Int] = []
+        var gets = 0
+        manager.commandSenderForTesting = { command, payload in
+            if command == "SET_VOLUME" { values.append(payload["volume"] as? Int ?? -1) }
+            if command == "GET_VOLUME" { gets += 1 }
+            return true
+        }
+        func remote(_ value: Int) {
+            manager.receiveStatusForTesting(["type": "volumeState", "current": value, "max": 15])
+        }
+        remote(4)
+        manager.beginVolumeSeeking()
+        manager.updateVolumeSeekValue(6)
+        remote(6)
+        manager.finishVolumeSeeking()
+        manager.finishVolumeSeeking()
+        XCTAssertEqual(values, [6])
+        manager.beginVolumeSeeking()
+        manager.updateVolumeSeekValue(8)
+        manager.updateVolumeSeekValue(10)
+        manager.updateVolumeSeekValue(11)
+        manager.finishVolumeSeeking()
+        remote(6)
+        XCTAssertEqual(manager.playbackStore.volume.current, 11)
+        XCTAssertEqual(values, [6, 11])
+        manager.disconnectResponseTests()
+        XCTAssertFalse(manager.playbackStore.volume.isSeeking)
+        XCTAssertEqual(manager.volumeMax, 0)
+        manager.configureResponseTests()
+        remote(2)
+        manager.updateVolumeSeekValue(5)
+        manager.finishVolumeSeeking()
+        remote(5)
+        try await Task.sleep(nanoseconds: 750_000_000)
+        XCTAssertEqual(values, [6, 11, 5])
+        XCTAssertEqual(manager.playbackStore.volume.current, 5)
+        XCTAssertEqual(gets, 0)
+    }
+
     func testCompactConnectionAndVolumePresentation() {
         XCTAssertEqual(
             DarkControlConnectionState.connected.compactTitle,
@@ -1750,6 +2671,34 @@ final class PerformanceStabilityTests: XCTestCase {
     }
 
     @MainActor
+    func testSystemCancelledSliderDoesNotCommitOrLeakIntoNextGesture() throws {
+        for step: Double? in [1, nil] {
+            var value = 5.0
+            var commits = [Double]()
+            var cancellations = 0
+            try withHostedPlayerSlider(
+                value: Binding(get: { value }, set: { value = $0 }),
+                step: step,
+                onEditingChanged: { if !$0 { commits.append(value) } },
+                onEditingCancelled: { cancellations += 1 }
+            ) { slider, _ in
+                slider.sendActions(for: .touchDown)
+                slider.value = 12
+                slider.sendActions(for: .valueChanged)
+                slider.sendActions(for: .touchCancel)
+                slider.sendActions(for: .touchUpInside)
+                XCTAssertTrue(commits.isEmpty, "Interrupted gesture committed a final command")
+                XCTAssertEqual(cancellations, 1)
+                slider.sendActions(for: .touchDown)
+                slider.value = 7
+                slider.sendActions(for: .valueChanged)
+                slider.sendActions(for: .touchUpOutside)
+                XCTAssertEqual(commits, [7])
+            }
+        }
+    }
+
+    @MainActor
     func testPlayerSliderAccessibilityAdjustmentCompletesEdit() throws {
         for step: Double? in [1, nil] {
             var value = 5.0
@@ -1792,6 +2741,7 @@ final class PerformanceStabilityTests: XCTestCase {
         step: Double? = 1,
         isEnabled: Bool = true,
         onEditingChanged: @escaping (Bool) -> Void = { _ in },
+        onEditingCancelled: @escaping () -> Void = {},
         assertions: (UISlider, UIWindow) throws -> Void
     ) throws {
         let host = UIHostingController(rootView: CompactPlayerSlider(
@@ -1802,7 +2752,8 @@ final class PerformanceStabilityTests: XCTestCase {
             isEnabled: isEnabled,
             accessibilityLabel: "Volume",
             accessibilityValue: "5 of 15",
-            onEditingChanged: onEditingChanged
+            onEditingChanged: onEditingChanged,
+            onEditingCancelled: onEditingCancelled
         ).frame(width: 280, height: 44))
         let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         let previousKeyWindow = scene?.windows.first(where: \.isKeyWindow)
@@ -1890,14 +2841,18 @@ final class PerformanceStabilityTests: XCTestCase {
         manager.syncPlaybackHistory()
         let firstID = try XCTUnwrap(requests.last?.payload["requestId"] as? String)
         manager.receiveStatusForTesting(["type": "playHistorySince", "requestId": firstID,
-            "items": [["sessionId": 1, "title": "First"]], "hasMore": true, "lastSessionId": 1])
+            "items": [["sessionId": 1, "title": "First", "endedAt": 1234]], "hasMore": true, "lastSessionId": 1])
         await fulfillment(of: [secondPageRequested], timeout: 2)
         XCTAssertTrue(manager.isPlaybackHistorySyncing)
         XCTAssertEqual(requests.last?.payload["afterSessionId"] as? Int64, 1)
+        let checkpoint = await loadPlaybackSyncState(store)
+        XCTAssertEqual(checkpoint.lastSyncedSessionId, 0)
+        let uncommitted = await loadPlaybackHistorySessions(store)
+        XCTAssertTrue(uncommitted.isEmpty)
         let secondID = try XCTUnwrap(requests.last?.payload["requestId"] as? String)
         XCTAssertNotEqual(firstID, secondID)
         manager.receiveStatusForTesting(["type": "playHistorySince", "requestId": secondID,
-            "items": [["sessionId": 2, "title": "Second"]], "hasMore": false, "lastSessionId": 2])
+            "items": [["sessionId": 2, "title": "Second", "endedAt": 1234]], "hasMore": false, "lastSessionId": 2])
         await fulfillment(of: [statsRequested], timeout: 2)
         XCTAssertFalse(manager.isPlaybackHistorySyncing)
         XCTAssertEqual(manager.playbackHistorySessions.map(\.sessionId), [2, 1])
@@ -1928,7 +2883,7 @@ final class PerformanceStabilityTests: XCTestCase {
         await fulfillment(of: [pageComplete], timeout: 2)
         XCTAssertEqual(manager.playbackHistorySessions.map(\.sessionId), [2, 1])
         manager.loadMorePlaybackHistory()
-        XCTAssertEqual(requests.count, requestsWhileLoading + 1, "A completed page must allow another request")
+        XCTAssertEqual(requests.count, requestsWhileLoading, "Do not repeat an exhausted page")
         await clearPlaybackHistory(store)
     }
 
@@ -2729,6 +3684,40 @@ final class PerformanceStabilityTests: XCTestCase {
         ))
     }
 
+    func testFollowOffsetRequiresTheRightTrackViewportAndMeasuredLayout() {
+        let geometry = FullLyricsBrowseGeometry()
+        geometry.prepare(for: "A")
+        let target = FullLyricsFollowTarget(identity: "A", layout: .default, index: 2, lineID: 22)
+        geometry.updateRows([22: CGRect(x: 0, y: 300, width: 250, height: 100)], for: "A")
+        XCTAssertNil(geometry.followOffset(for: target))
+        geometry.updateViewport(CGRect(x: 0, y: 100, width: 250, height: 400))
+        XCTAssertEqual(geometry.followOffset(for: target), 150)
+        geometry.updateRows([22: CGRect(x: 0, y: 510, width: 250, height: 100)], for: "A")
+        XCTAssertNil(geometry.followOffset(for: target), "A prefetched row is not a visible anchor")
+        geometry.updateRows([22: CGRect(x: 0, y: 300, width: 250, height: 900)], for: "A")
+        XCTAssertEqual(geometry.followOffset(for: target), 300)
+        let next = FullLyricsLayoutKey(documentRevision: 1, mode: .original, dynamicTypeSize: .large)
+        XCTAssertNil(geometry.followOffset(for: .init(identity: "A", layout: next, index: 2, lineID: 22)))
+        geometry.prepare(for: "B")
+        XCTAssertNil(geometry.followOffset(for: target))
+    }
+
+    func testFollowAnimatesOnlyAdjacentRowsOfTheSameStableDocument() {
+        func target(_ index: Int, _ id: Int?, _ track: String = "song", _ revision: UInt64 = 1) -> FullLyricsFollowTarget {
+            FullLyricsFollowTarget(identity: track,
+                layout: .init(documentRevision: revision, mode: .original, dynamicTypeSize: .large),
+                index: index, lineID: id)
+        }
+        let old = target(2, 22)
+        XCTAssertNotEqual(old, target(2, 23))
+        XCTAssertTrue(target(3, 23).shouldAnimate(from: old, reduceMotion: false))
+        XCTAssertFalse(target(3, 23).shouldAnimate(from: old, reduceMotion: true))
+        for next in [target(2, 23), target(3, 23, "other"), target(3, 23, "song", 2),
+                     target(12, 32), target(3, nil), target(22, 22)] {
+            XCTAssertFalse(next.shouldAnimate(from: old, reduceMotion: false))
+        }
+    }
+
     func testFullLyricsFollowStateOnlyResumesExplicitlyOrOnTrackChange() {
         var state = FullLyricsFollowState()
         XCTAssertFalse(state.showsReturnToCurrent)
@@ -3523,7 +4512,10 @@ final class PerformanceStabilityTests: XCTestCase {
         sessions: [PlaybackHistorySession]
     ) async -> [PlaybackHistorySession] {
         await withCheckedContinuation { continuation in
-            store.mergeSessions(sessions) { result in
+            store.mergeSessions(sessions, onFailure: {
+                XCTFail("History write failed")
+                continuation.resume(returning: [])
+            }) { result in
                 continuation.resume(returning: result)
             }
         }
@@ -3651,4 +4643,958 @@ private final class AlbumArtReceiverTestDelegate: AlbumArtReceiverDelegate {
     func albumArtPublishLiveArtwork(image: UIImage, key: String, reason: String) {}
     func albumArtClearLiveArtwork(reason: String, shouldUpdate: Bool) {}
     func albumArtUpdateLiveActivity(force: Bool, reason: String) {}
+}
+
+final class SecondaryProgressTests: XCTestCase {
+    private let track = "fixture-track"
+    private let remote = String(repeating: "1a", count: 12)
+
+    @MainActor private func primary(_ manager: BLETestManager, count: Int, base: String = "line") {
+        manager.receiveStatusForTesting(["type":"fullLyricsStart","trackId":track,"count":count])
+        for i in 0..<count {
+            manager.receiveStatusForTesting(["type":"fullLyricsChunk","trackId":track,"index":i,
+                "timeMs":i * 1000,"durationMs":1000,"text":"\(base)\(i)"])
+        }
+        manager.receiveStatusForTesting(["type":"fullLyricsEnd","trackId":track])
+    }
+
+    @MainActor private func window(_ manager: BLETestManager, text: String, generation: Int = 7) {
+        for kind in ["Start","Chunk","End"] {
+            manager.receiveStatusForTesting(["type":"lyricWindow" + kind,"trackId":track,
+                "transferId":"w","generation":generation,"index":0,"count":1,"timeMs":0,
+                "durationMs":1000,"text":text])
+        }
+    }
+
+    @MainActor private func secondary(_ manager: BLETestManager, kind: String,
+                                      id: String = "sec", mode: String = "translation",
+                                      line: Int = 0, part: Int = 0, parts: Int = 1,
+                                      items: Int = 1, text: String = "updated", reason: String = "") {
+        manager.receiveStatusForTesting(["type":"lyricSecondary" + kind, "trackId":track,"mode":mode,
+            "transferId":id,"itemCount":items,"lineIndex":line,"partCount":parts,"partIndex":part,
+            "text":text,"reason":reason])
+    }
+
+    private func cache(confirmed: Bool = true, fingerprint: String? = nil) -> FullLyricsCacheEntry {
+        let lines = [FullLyricsCacheEntry.Line(index: 0, timeMs: 0, durationMs: 1000, text: "line0",
+            translation: "cached", romanization: nil, words: [])]
+        let local = FullLyricsCacheEntry.localContentFingerprint(title: "Fixture", artist: "Artist", lines: lines)
+        return FullLyricsCacheEntry(version: FullLyricsCacheEntry.version, trackId: track, title: "Fixture",
+            artist: "Artist", album: "-", lines: lines, savedAt: Date(), fingerprint: remote,
+            localContentFingerprint: fingerprint ?? local, schemaVersion: 1, expectedLineCount: 1,
+            expectedTranslationLineCount: 1, expectedRomanizationLineCount: 0,
+            confirmedSecondaryFingerprint: confirmed ? remote : nil)
+    }
+
+    private func metadata(_ type: String = "fullLyricsCacheMetadata", fp: String? = nil,
+                          translations: Int = 1, generation: Int = 7) -> [String:Any] {
+        ["type": type, "id":track, "g":generation, "fp":fp ?? remote, "sv":1,"n":1,"tc":translations,"rc":0]
+    }
+
+    @MainActor func testOnlyNegotiatedExactCurrentCacheMaySuppressSecondaryRequests() async throws {
+        for source in ["confirmed", "legacy-projection", "corrupt", "unnegotiated"] {
+            let manager = BLETestManager(automaticallyStartBluetooth:false)
+            manager.configureLyricsForTesting(entry:cache(confirmed:source != "legacy-projection",
+                fingerprint:source == "corrupt" ? "changed" : nil), negotiated:source != "unnegotiated")
+            defer { manager.disconnectResponseTests() }
+            let sent = expectation(description:"primary \(source)")
+            var primaryCalls = 0
+            var languages = [String]()
+            manager.commandSenderForTesting = { cmd, payload in
+                if cmd == "GET_FULL_LYRICS" {
+                    primaryCalls += 1
+                    let eligible = source == "confirmed" || source == "legacy-projection"
+                    XCTAssertEqual(payload["fp"] as? String, eligible ? self.remote : nil)
+                    sent.fulfill()
+                } else if cmd == "GET_LYRIC_SECONDARY" {
+                    languages.append(payload["mode"] as! String)
+                }
+                return true
+            }
+            manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslationRomanization)
+            manager.sendGetFullLyrics()
+            await fulfillment(of:[sent],timeout:2)
+            window(manager,text:"in-flight window")
+            manager.receiveStatusForTesting(metadata("fullLyricsNotModified",generation:6))
+            XCTAssertTrue(languages.isEmpty)
+            XCTAssertEqual(manager.fullLyrics.first?.text,"in-flight window")
+            manager.receiveStatusForTesting(metadata("fullLyricsNotModified"))
+            if source == "confirmed" || source == "legacy-projection" {
+                XCTAssertEqual(manager.fullLyrics.first?.text,"line0")
+                XCTAssertEqual(manager.fullLyrics.first?.translation,"cached")
+                XCTAssertEqual(manager.romanizationLyricsState,.unavailable)
+                manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.original)
+                manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslationRomanization)
+                XCTAssertEqual(languages,source == "confirmed" ? [] : ["translation"])
+                if source == "confirmed" { XCTAssertEqual(manager.translationLyricsState,.ready) }
+            } else {
+                // No validation request was made. Even a matching unsolicited
+                // notification cannot authorize reuse of this document.
+                XCTAssertEqual(manager.fullLyrics.first?.text,"in-flight window")
+                primary(manager,count:1)
+                XCTAssertEqual(languages,["translation"])
+            }
+            XCTAssertEqual(primaryCalls,1)
+        }
+    }
+
+    @MainActor func testInFlightLyricsPreparationDoesNotRepublishAfterDisconnect() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = FullLyricsCacheStore(directoryURL: directory)
+        let manager = BLETestManager(automaticallyStartBluetooth: false, lyricsCacheStore: store)
+        manager.configureLyricsForTesting()
+        let release = DispatchSemaphore(value: 0)
+        let gate = expectation(description: "preparation blocked")
+        let entry = cache()
+        store.save(preparing: {
+            XCTAssertFalse(Thread.isMainThread)
+            gate.fulfill()
+            _ = release.wait(timeout: .now() + 5)
+            return FullLyricsCacheStore.Record(checking: entry)
+        })
+        await fulfillment(of: [gate], timeout: 2)
+        primary(manager, count: 120)
+        XCTAssertEqual(manager.fullLyrics.count, 120)
+        XCTAssertNil(manager.cachedLyricsForTesting)
+        manager.disconnectResponseTests()
+        release.signal()
+        await manager.awaitLyricsCachePreparationForTesting()
+        XCTAssertNil(manager.cachedLyricsForTesting)
+        let saved: FullLyricsCacheEntry? = await withCheckedContinuation { continuation in
+            store.load(trackId: track, title: "Fixture", artist: "Artist") { continuation.resume(returning: $0) }
+        }
+        XCTAssertEqual(saved?.lines.count, 120)
+        await withCheckedContinuation { done in
+            store.onDiskQueueForTesting { done.resume() }
+        }
+    }
+
+    @MainActor func testFreshMetadataCannotCertifyProvisionalContentWithMatchingCounts() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth:false)
+        manager.configureLyricsForTesting(entry:cache())
+        defer { manager.disconnectResponseTests() }
+        let sent = expectation(description:"primary")
+        var requested = [String]()
+        manager.commandSenderForTesting = { command, payload in
+            if command == "GET_FULL_LYRICS" { sent.fulfill() }
+            if command == "GET_LYRIC_SECONDARY" { requested.append(payload["mode"] as! String) }
+            return true
+        }
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslationRomanization)
+        manager.sendGetFullLyrics()
+        await fulfillment(of:[sent],timeout:2)
+        let newFingerprint = String(repeating:"9a", count:12)
+        manager.receiveStatusForTesting(metadata(fp:newFingerprint))
+        primary(manager,count:1)
+        XCTAssertEqual(manager.fullLyrics.first?.translation,"cached")
+        XCTAssertEqual(manager.romanizationLyricsState,.unavailable)
+        await manager.awaitLyricsCachePreparationForTesting()
+        XCTAssertNotNil(manager.cachedLyricsForTesting)
+        XCTAssertNil(manager.cachedLyricsForTesting?.validationDescriptor)
+        XCTAssertEqual(requested,["translation"])
+        for kind in ["Start","Part","End"] { secondary(manager,kind:kind) }
+        XCTAssertEqual(manager.fullLyrics.first?.translation,"updated")
+        await manager.awaitLyricsCachePreparationForTesting()
+        let entry = try XCTUnwrap(manager.cachedLyricsForTesting)
+        XCTAssertEqual(entry.validationDescriptor?.fingerprint,newFingerprint)
+        XCTAssertEqual(entry.confirmedSecondaryFingerprint,newFingerprint)
+        let persisted = try JSONDecoder().decode(FullLyricsCacheEntry.self, from:JSONEncoder().encode(entry))
+        XCTAssertTrue(persisted.canReuseValidatedSecondary)
+        XCTAssertEqual(persisted.validationDescriptor,entry.validationDescriptor)
+        XCTAssertEqual(requested,["translation"])
+    }
+
+    @MainActor func testOnlyExplicitZeroSuppressesAndRemovesOldText() async {
+        for invalid in [false,true] {
+            let manager = BLETestManager(automaticallyStartBluetooth:false)
+            manager.configureLyricsForTesting(entry:cache())
+            defer { manager.disconnectResponseTests() }
+            let sent = expectation(description:"primary")
+            var requested = 0
+            manager.commandSenderForTesting = { cmd,_ in
+                if cmd == "GET_FULL_LYRICS" { sent.fulfill() }
+                if cmd == "GET_LYRIC_SECONDARY" { requested += 1 }
+                return true
+            }
+            manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslation)
+            manager.sendGetFullLyrics()
+            await fulfillment(of:[sent],timeout:2)
+            var descriptor = metadata(translations:0)
+            if invalid { descriptor.removeValue(forKey:"tc") }
+            manager.receiveStatusForTesting(descriptor)
+            primary(manager,count:1)
+            XCTAssertEqual(requested,invalid ? 1 : 0)
+            if invalid {
+                secondary(manager,kind:"Unavailable",reason:"not available")
+            }
+            XCTAssertEqual(manager.translationLyricsState,.unavailable)
+            XCTAssertNil(manager.fullLyrics.first?.translation)
+            await manager.awaitLyricsCachePreparationForTesting()
+            XCTAssertNotNil(manager.cachedLyricsForTesting)
+            XCTAssertNil(manager.cachedLyricsForTesting?.lines.first?.translation)
+        }
+    }
+
+    func testMalformedCountsCannotMasqueradeAsVerifiedZero() {
+        for value in [NSNull(),false,"invalid",-1,0.5,2] as [Any] {
+            var response = metadata()
+            response["rc"] = value
+            XCTAssertNil(FullLyricsCacheValidationDescriptor(object:response,trackId:track,
+                currentTrackId:track,generation:7,currentGeneration:7))
+        }
+    }
+
+    @MainActor func testDisconnectBeforeDelayedFullRequestCancelsOldIdentityAndLateValidation() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth:false)
+        manager.configureLyricsForTesting(entry:cache())
+        var commands = [String]()
+        manager.commandSenderForTesting = { cmd,_ in commands.append(cmd); return true }
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslation)
+        manager.sendGetFullLyrics()
+        manager.disconnectResponseTests()
+        manager.configureLyricsForTesting(entry:cache())
+        defer { manager.disconnectResponseTests() }
+        manager.receiveStatusForTesting(metadata("fullLyricsNotModified"))
+        try await Task.sleep(nanoseconds:100_000_000)
+        XCTAssertTrue(commands.isEmpty)
+        XCTAssertNotEqual(manager.translationLyricsState,.ready)
+        primary(manager,count:1,base:"changed")
+        XCTAssertEqual(commands,["GET_LYRIC_SECONDARY"])
+        XCTAssertNil(manager.fullLyrics.first?.translation)
+    }
+
+    @MainActor func testEarlyDemandWaitsForFinalAndLateWindowCannotReplaceOrDowngradeIt() {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureLyricsForTesting()
+        defer { manager.disconnectResponseTests() }
+        var requests = [String]()
+        manager.commandSenderForTesting = { name, payload in
+            if name == "GET_LYRIC_SECONDARY" { requests.append(payload["mode"] as! String) }
+            return true
+        }
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .originalTranslationRomanization)
+        window(manager, text: "provisional")
+        XCTAssertTrue(requests.isEmpty)
+        XCTAssertEqual(manager.translationLyricsState, .waitingForDocument)
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .originalRomanization)
+        primary(manager, count: 5)
+        XCTAssertEqual(requests, ["romanization"])
+        window(manager, text: "cannot overwrite", generation: 6)
+        window(manager, text: "cannot overwrite")
+        XCTAssertEqual(manager.fullLyrics.count, 5)
+        XCTAssertEqual(manager.fullLyrics.first?.text, "line0")
+        XCTAssertEqual(manager.mediaLoadingState.lyric, .ready(lineCount: 5))
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .originalTranslationRomanization)
+        XCTAssertEqual(manager.translationLyricsState, .queued)
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .original)
+        secondary(manager, kind:"Unavailable", mode:"romanization", reason:"busy")
+        XCTAssertEqual(manager.translationLyricsState, .idle)
+        XCTAssertEqual(manager.romanizationLyricsState, .idle)
+        XCTAssertEqual(requests, ["romanization"])
+    }
+
+    @MainActor func test360PartsRequireOneIdleTimerAndAtMostTenGeometryFreeUpdates() {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureLyricsForTesting()
+        defer { manager.disconnectResponseTests() }
+        manager.commandSenderForTesting = { _,_ in true }
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .originalTranslation)
+        primary(manager, count: 120)
+        secondary(manager, kind:"Start", items:120)
+        let document = manager.lyricsStore.documentRevision
+        let layout = manager.lyricsStore.layoutRevision
+        for line in 0..<120 {
+            for part in [2,2,1,0] {
+                secondary(manager, kind:"Part", line:line, part:part, parts:3, text:"\(line).\(part) ")
+            }
+        }
+        XCTAssertEqual(manager.secondaryProgressForTesting,361)
+        XCTAssertEqual(manager.secondaryIdleSchedulesForTesting,1)
+        XCTAssertEqual(manager.lyricsStore.documentRevision - document,10)
+        XCTAssertEqual(manager.lyricsStore.layoutRevision,layout)
+        XCTAssertEqual(manager.translationLyricsState,.receiving(completed:120,total:120))
+        XCTAssertTrue(manager.fullLyrics.allSatisfy { $0.translation == nil })
+        secondary(manager, kind:"End")
+        XCTAssertEqual(manager.translationLyricsState,.ready)
+        XCTAssertEqual(manager.lyricsStore.layoutRevision,layout + 1)
+        for i in 0..<120 {
+            XCTAssertEqual(manager.fullLyrics[i].translation, "\(i).0 \(i).1 \(i).2")
+        }
+    }
+
+    @MainActor func testBusyRetryIsBoundedAndFailureTapBelongsToOneLanguageAndAttempt() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureLyricsForTesting()
+        defer { manager.disconnectResponseTests() }
+        var requests = [String]()
+        manager.commandSenderForTesting = { name, payload in
+            if name == "GET_LYRIC_SECONDARY" { requests.append(payload["mode"] as! String) }
+            return true
+        }
+        primary(manager,count:1)
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslationRomanization)
+        secondary(manager,kind:"Unavailable",reason:"busy")
+        XCTAssertEqual(manager.translationLyricsState,.retrying)
+        secondary(manager,kind:"Unavailable",mode:"romanization",reason:"not available")
+        XCTAssertEqual(manager.romanizationLyricsState,.unavailable)
+        try await Task.sleep(nanoseconds: 520_000_000)
+        XCTAssertEqual(requests, ["translation","romanization","translation"])
+        secondary(manager,kind:"Unavailable",reason:"lyrics loading")
+        guard case .failed(_, let attempt) = manager.translationLyricsState else { return XCTFail("not failed") }
+        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.originalTranslationRomanization)
+        manager.retryLyricSecondary(.romanization,attempt:attempt)
+        XCTAssertEqual(requests.count, 3)
+        manager.retryLyricSecondary(.translation,attempt:attempt)
+        manager.retryLyricSecondary(.translation,attempt:attempt)
+        secondary(manager,kind:"Unavailable",reason:"part exceeds MTU")
+        manager.retryLyricSecondary(.translation,attempt:attempt)
+        XCTAssertEqual(requests.count,4)
+        XCTAssertEqual(requests.last,"translation")
+    }
+
+    @MainActor func testHidingOrDisconnectingRevokesDeferredRetry() async throws {
+        for hide in [true,false] {
+            let manager = BLETestManager(automaticallyStartBluetooth:false)
+            manager.configureLyricsForTesting()
+            defer { manager.disconnectResponseTests() }
+            var commands = 0
+            manager.commandSenderForTesting = { _,_ in commands += 1; return false }
+            manager.requestTranslationForTesting()
+            XCTAssertEqual(manager.translationLyricsState,.retrying)
+            if hide { manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode:.original) }
+            else { manager.disconnectResponseTests() }
+            try await Task.sleep(nanoseconds:500_000_000)
+            XCTAssertEqual(commands,1)
+            XCTAssertEqual(manager.translationLyricsState,.idle)
+        }
+    }
+
+
+    func testStartIdleAndAbsoluteBoundaries() {
+        for delta in [-1, 0, 1] as [Int64] {
+            var start = SecondaryProgressDeadline(started: 0)
+            XCTAssertEqual(start.progress(at: 3000 + delta), delta < 0)
+            var idle = SecondaryProgressDeadline(started: 0)
+            XCTAssertTrue(idle.progress(at: 500))
+            XCTAssertEqual(idle.progress(at: 3500 + delta), delta < 0)
+            var absolute = SecondaryProgressDeadline(started: 0)
+            for n in 1...9 { XCTAssertTrue(absolute.progress(at: Int64(n * 1000))) }
+            XCTAssertEqual(absolute.progress(at: 10000 + delta), delta < 0)
+        }
+    }
+
+    @MainActor func testBothSecondaryModesReassembleReverseOrderOnce() {
+        for mode in ["translation", "romanization"] {
+            let manager = BLETestManager(automaticallyStartBluetooth: false)
+            manager.configureResponseTests()
+            defer { manager.disconnectResponseTests() }
+            manager.commandSenderForTesting = { _, _ in true }
+            manager.requestTranslationForTesting(romanization: mode == "romanization")
+            let pieces = ["在海边看星空在海边看", "星空在海边看星空在海", "边看星空"]
+            func frame(_ kind: String, _ index: Int = 0, id: String = "01234567") {
+                manager.receiveStatusForTesting(["type": "lyricSecondary" + kind,
+                    "trackId": "fixture-track", "mode": mode, "transferId": id,
+                    "lineIndex": 0, "partCount": 3, "partIndex": index,
+                    "text": pieces[index], "itemCount": 1])
+            }
+            frame("Start")
+            frame("Part", 2, id: "wrong")
+            frame("Start")
+            for n in [2, 2, 1, 0] { frame("Part", n) }
+            frame("End")
+            frame("End")
+            XCTAssertEqual(manager.secondaryProgressForTesting, 4)
+            let line = manager.fullLyrics.first
+            XCTAssertEqual(mode == "translation" ? line?.translation : line?.romanization, pieces.joined())
+        }
+    }
+
+    @MainActor func testTotalDeadlineRejectsLateStartAndConflictingRetryDoesNotLoop() async throws {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        var requests = 0
+        let retried = expectation(description: "absolute deadline triggered retry")
+        manager.commandSenderForTesting = { command, _ in
+            if command == "GET_LYRIC_SECONDARY" {
+                requests += 1
+                if requests == 2 { retried.fulfill() }
+            }
+            return true
+        }
+        func send(_ type: String, _ id: String, part: Int = 0, text: String = "first") {
+            manager.receiveStatusForTesting(["type": "lyricSecondary" + type,
+                "trackId": "fixture-track", "mode": "translation", "transferId": id,
+                "lineIndex": 0, "partCount": 20, "partIndex": part,
+                "text": text, "itemCount": 1])
+        }
+        manager.requestTranslationForTesting()
+        send("Start", "old")
+        for part in 0..<9 {
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            XCTAssertEqual(requests, 1)
+            send("Part", "old", part: part)
+        }
+        await fulfillment(of: [retried], timeout: 2.6)
+        let revision = manager.secondaryProgressForTesting
+        send("Start", "old")
+        XCTAssertEqual(manager.secondaryProgressForTesting, revision)
+        send("Start", "new")
+        send("Part", "new")
+        XCTAssertEqual(manager.secondaryProgressForTesting, revision + 2)
+        send("Part", "new", text: "conflict")
+        send("End", "new")
+        try await Task.sleep(nanoseconds: 650_000_000)
+        XCTAssertEqual(requests, 2)
+        XCTAssertNil(manager.fullLyrics.first?.translation)
+    }
+
+    @MainActor func testDuplicateStartAndPartDoNotExtendIdle() {
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        manager.commandSenderForTesting = { _, _ in true }
+        manager.requestTranslationForTesting()
+        func frame(_ type: String, _ index: Int = 0) {
+            manager.receiveStatusForTesting(["type": "lyricSecondary" + type,
+                "trackId": "fixture-track", "mode": "translation", "transferId": "first",
+                "lineIndex": 0, "partCount": 2, "partIndex": index,
+                "text": index == 0 ? "测试" : "翻译", "itemCount": 1])
+        }
+        frame("Start")
+        frame("Part")
+        let revision = manager.secondaryProgressForTesting
+        XCTAssertGreaterThanOrEqual(revision, 2)
+        frame("Start")
+        frame("Part")
+        XCTAssertEqual(manager.secondaryProgressForTesting, revision)
+        frame("Part", 1)
+        frame("End")
+        XCTAssertEqual(manager.fullLyrics.first?.translation, "测试翻译")
+        frame("Start")
+        XCTAssertEqual(manager.secondaryProgressForTesting, revision + 1)
+    }
+}
+
+final class HistoryPreviewTests: XCTestCase {
+    @MainActor func testSony185PreviewFixture() async throws {
+        let frames = #"""
+{"type":"historyPayloadStart","requestId":"history-head-ABCD1234","responseType":"playHistoryPage","size":315,"chunks":5}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":0,"data":"eyJ0eXBlIjoicGxheUhpc3RvcnlQYWdlIiwicmVxdWVzdElkIjoiaGlzdG9yeS1oZWFkLUFCQ0QxMjM0IiwiaXRlbXMiOlt7"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":1,"data":"InNlc3Npb25JZCI6MjAwMCwidHJhY2tLZXkiOiJmaXh0dXJlIiwidGl0bGUiOiLlpI\/ml6Xwn461IFwvIOa1i+ivlSIs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":2,"data":"ImFydGlzdCI6IkEiLCJhbGJ1bSI6IkIiLCJhcnR3b3JrSWQiOm51bGwsInN0YXJ0ZWRBdCI6MTIzLCJlbmRlZEF0IjpudWxs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":3,"data":"LCJsaXN0ZW5lZE1zIjoxMDAwLCJkdXJhdGlvbk1zIjoxOTAwMDAsImNvdW50ZWRQbGF5Ijp0cnVlfV0sImhhc01vcmUiOnRy"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":4,"data":"dWUsIm5leHRCZWZvcmVTZXNzaW9uSWQiOjIwMDB9"}
+{"type":"historyPayloadEnd","requestId":"history-head-ABCD1234","responseType":"playHistoryPage"}
+"""#.split(separator: "\n")
+        for scenario in ["valid", "missing", "conflict", "wrongType"] {
+            await withCheckedContinuation { done in PlaybackHistoryStore.shared.clear { done.resume() } }
+            let manager = BLETestManager(automaticallyStartBluetooth: false)
+            manager.configureResponseTests()
+            defer { manager.disconnectResponseTests() }
+            manager.historyHeadIDForTesting = "history-head-ABCD1234"
+            let since = expectation(description: "exactly one fallback")
+            manager.commandSenderForTesting = { cmd, args in
+                if cmd == "GET_PLAY_HISTORY_SINCE" {
+                    XCTAssertEqual(args["afterSessionId"] as? Int64, 0)
+                    since.fulfill()
+                }
+                return true
+            }
+            manager.syncPlaybackHistory(previewFirst: true)
+            for (index, frame) in frames.enumerated() {
+                var packet = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(frame.utf8)) as? [String: Any])
+                if index == 1 && scenario == "missing" { continue }
+                if index == frames.count - 1 && scenario == "wrongType" { packet["responseType"] = "playStats" }
+                manager.receiveStatusForTesting(packet)
+                if index == 1 {
+                    if scenario == "conflict" { packet["data"] = "AA==" }
+                    manager.receiveStatusForTesting(packet)
+                }
+            }
+            await fulfillment(of: [since], timeout: 3)
+            if scenario == "valid" {
+                let row = try XCTUnwrap(manager.playbackHistorySessions.first)
+                XCTAssertEqual(row.title, "夏日🎵 / 测试")
+                XCTAssertNil(row.endedAt)
+                XCTAssertNil(row.artworkId)
+            } else { XCTAssertTrue(manager.playbackHistorySessions.isEmpty) }
+        }
+    }
+
+    @MainActor
+    func testHistoryVisibility() async throws {
+        let store = PlaybackHistoryStore.shared
+        await withCheckedContinuation { done in store.clear { done.resume() } }
+        let manager = BLETestManager(automaticallyStartBluetooth: false)
+        manager.configureResponseTests()
+        defer { manager.disconnectResponseTests() }
+        let finished = expectation(description:"statistics started")
+        let total = 2000
+        var pages = 0
+        var firstPage: Int?
+        var firstWeek: Int?
+        var publishes = 0
+        let now = Date()
+        let cal = Calendar.current
+        let start = cal.date(byAdding:.day,value:-6,to:cal.startOfDay(for:now))!
+        let week = Int64(start.timeIntervalSince1970*1000)
+        let startMs = ProcessInfo.processInfo.systemUptime
+        let sub = manager.$playbackHistorySessions.sink { rows in
+            guard !rows.isEmpty else {return}
+            publishes += 1
+            let visible = rows.filter { $0.startedAt >= week }
+            if firstPage == nil { firstPage = pages }
+            if !visible.isEmpty && firstWeek == nil { firstWeek = pages }
+            print("PROBE pages=\(pages) count=\(rows.count) matchingWeek=\(visible.count) newest=\(rows.first?.sessionId ?? -1)")
+        }
+        manager.commandSenderForTesting = { cmd, args in
+            if cmd == "GET_PLAY_STATS" { finished.fulfill() }
+            if cmd == "GET_PLAY_HISTORY_PAGE", let id = args["requestId"] as? String {
+                XCTAssertNil(args["beforeSessionId"])
+                let rows: [[String: Any]] = (1981...2000).reversed().map {
+                    ["sessionId": $0, "startedAt": week + 100, "title": "预览"]
+                }
+                DispatchQueue.main.async { [weak manager] in
+                    manager?.receiveStatusForTesting(["type": "playHistoryPage", "requestId": id,
+                        "items": rows, "hasMore": true, "nextBeforeSessionId": 1981])
+                }
+                return true
+            }
+            guard cmd == "GET_PLAY_HISTORY_SINCE",
+                  let cursor = args["afterSessionId"] as? Int64,
+                  let id = args["requestId"] as? String else {return true}
+            let offset = Int(cursor)
+            guard offset == pages * 20, offset < total else { XCTFail("unexpected cursor"); return false }
+            pages += 1
+            let end = min(offset+20,total)
+            let rows: [[String:Any]] = (offset..<end).map { k in
+                // Twenty plays per day. Final 140 records are in this seven-day range.
+                let date = cal.date(byAdding:.day,value:k/20-99,to:cal.startOfDay(for:now))!
+                let stamp = Int64(date.timeIntervalSince1970*1000)+Int64(k%20)*240000
+                return ["sessionId":k+1,"trackKey":"test-\(k)","title":"测试歌曲","artist":"测试歌手","album":"专辑","startedAt":stamp,"endedAt":stamp+210000,"listenedMs":210000,"durationMs":216000,"countedPlay":true]
+            }
+            DispatchQueue.main.async { [weak manager] in
+                manager?.receiveStatusForTesting(["type":"playHistorySince","requestId":id,
+                    "items":rows,"hasMore":end<total,"lastSessionId":end])
+            }
+            return true
+        }
+        manager.syncPlaybackHistory(previewFirst: true)
+        await fulfillment(of:[finished],timeout:20)
+        sub.cancel()
+        print("PROBE history pages=\(pages) published=\(publishes) firstBatch=\(firstPage ?? -1) firstWeek=\(firstWeek ?? -1) timeNoRadioMs=\(Int((ProcessInfo.processInfo.systemUptime-startMs)*1000))")
+        XCTAssertEqual(firstPage,0)
+        XCTAssertEqual(firstWeek,0)
+        XCTAssertEqual(pages, 100)
+        XCTAssertEqual(manager.playbackHistorySessions.filter { $0.startedAt >= week }.count, 140)
+        XCTAssertEqual(manager.playbackHistorySessions.first?.sessionId,2000)
+    }
+}
+
+final class ArtworkValidationLoaderTests: XCTestCase {
+    // Lookups, decoding and writes send callbacks to main from the serial I/O queue.
+    // A callback can enqueue another I/O operation, so drain each stage separately.
+    @MainActor private func drainArtworkIO() async {
+        let drained = expectation(description: "artwork I/O callbacks delivered")
+        ArtworkImageCache.shared.performIO {
+            DispatchQueue.main.async { drained.fulfill() }
+        }
+        await fulfillment(of: [drained], timeout: 10)
+    }
+
+    @MainActor func testWriteDeleteAndUnrelatedEvictionDuringPendingLookup() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let delegate = AlbumArtReceiverTestDelegate()
+        let receiver = AlbumArtReceiver(delegate: delegate, cacheDirectory: root)
+        let id = "lookup-\(UUID().uuidString)"
+        delegate.trackID = id
+        defer {
+            receiver.clearCurrentIdentity(reason: "fixture")
+            try? FileManager.default.removeItem(at: root)
+        }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 610, height: 610), format: format).image {
+            UIColor.blue.setFill()
+            $0.fill(CGRect(x: 0, y: 0, width: 305, height: 610))
+            UIColor.orange.setFill()
+            $0.fill(CGRect(x: 305, y: 0, width: 305, height: 610))
+        }
+        func stallIO() async -> DispatchSemaphore {
+            let started = expectation(description: "IO held")
+            let release = DispatchSemaphore(value: 0)
+            ArtworkImageCache.shared.performIO {
+                started.fulfill()
+                _ = release.wait(timeout: .now() + 6)
+            }
+            await fulfillment(of: [started], timeout: 3)
+            return release
+        }
+        let write = await stallIO()
+        receiver.handleIdentity(id: id)
+        receiver.handleOffer(id: id)
+        receiver.replaceFixtureArtwork(id: id, image: image)
+        for _ in 0..<100 { receiver.handleOffer(id: id) }
+        receiver.replaceFixtureArtwork(id: "unrelated", image: nil)
+        XCTAssertEqual(receiver.validationReads, 2)
+        write.signal()
+        await drainArtworkIO()
+        XCTAssertEqual(receiver.artworkDisplayQuality, .hq)
+        XCTAssertEqual(receiver.albumArtImage?.pixelWidth, 610)
+        XCTAssertEqual(delegate.commands.filter { $0.command == "ALBUM_ART_REQUEST" }.count, 1)
+        XCTAssertFalse(delegate.commands.contains { $0.command == "ALBUM_ART_SKIP" })
+        receiver.clearCurrentIdentity(reason: "fixture")
+        delegate.commands.removeAll()
+        let deletion = await stallIO()
+        receiver.handleIdentity(id: id)
+        receiver.handleOffer(id: id)
+        receiver.replaceFixtureArtwork(id: id, image: nil)
+        receiver.handleOffer(id: id)
+        deletion.signal()
+        await drainArtworkIO()
+        XCTAssertNil(receiver.albumArtImage)
+        XCTAssertEqual(receiver.artworkDisplayQuality, .placeholder)
+        XCTAssertFalse(delegate.commands.contains { $0.command == "ALBUM_ART_SKIP" })
+        XCTAssertEqual(delegate.commands.filter { $0.command == "ALBUM_ART_REQUEST" }.count, 1)
+    }
+
+    @MainActor func testCancelledLookupAndStalledPreviewMetadataCannotReplaceCurrentArtwork() async throws {
+        let delegate = AlbumArtReceiverTestDelegate()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let receiver = AlbumArtReceiver(delegate: delegate, cacheDirectory: root)
+        let old = UUID().uuidString
+        let id = UUID().uuidString
+        defer {
+            receiver.clearCurrentIdentity(reason: "test cleanup")
+            try? FileManager.default.removeItem(at: root)
+        }
+        let release = DispatchSemaphore(value: 0)
+        let entered = expectation(description: "disk is stalled")
+        ArtworkImageCache.shared.performIO {
+            entered.fulfill()
+            XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        delegate.trackID = old
+        receiver.handleIdentity(id: old)
+        receiver.handleOffer(id: old)
+        XCTAssertEqual(receiver.validationReads, 1)
+        NotificationCenter.default.post(name: UIApplication.didReceiveMemoryWarningNotification, object: nil)
+        delegate.trackID = id
+        receiver.handleIdentity(id: id)
+        receiver.handleOffer(id: id)
+        XCTAssertEqual(receiver.validationReads, 2)
+        XCTAssertTrue(delegate.commands.isEmpty)
+        release.signal()
+        await drainArtworkIO()
+        let requests = delegate.commands.filter { $0.command == "ALBUM_ART_REQUEST" }
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.extra["id"] as? String, id)
+        XCTAssertEqual(requests.first?.extra["quality"] as? String, "preview")
+        XCTAssertFalse(delegate.commands.contains { $0.extra["id"] as? String == old })
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 420, height: 420), format: format)
+            .image { renderer in
+                UIColor.green.setFill()
+                renderer.fill(CGRect(x: 0, y: 0, width: 210, height: 420))
+                UIColor.blue.setFill()
+                renderer.fill(CGRect(x: 210, y: 0, width: 210, height: 420))
+            }
+        let data = try XCTUnwrap(image.jpegData(compressionQuality: 0.85))
+        func send(_ quality: String) {
+            receiver.handleLegacyStart(id: id, quality: quality, size: data.count, chunks: 1)
+            receiver.handleLegacyChunk(id: id, quality: quality, index: 0, base64: data.base64EncodedString())
+            receiver.handleLegacyEnd(id: id, quality: quality)
+        }
+        var events: [String] = []
+        delegate.onLog = { events.append($0) }
+        send("preview")
+        await drainArtworkIO() // Decode and enqueue the disk write.
+        XCTAssertEqual(receiver.artworkDisplayQuality, .preview, events.joined(separator: "\n"))
+        await drainArtworkIO() // Observe the write result before submitting HQ.
+        XCTAssertEqual(events.filter { $0.contains("saved id=\(id) quality=preview") }.count, 1,
+                       events.joined(separator: "\n"))
+        events.removeAll()
+        send("hq")
+        await drainArtworkIO()
+        XCTAssertEqual(events.filter { $0.contains("no visual upgrade") }.count, 1,
+                       events.joined(separator: "\n"))
+        XCTAssertEqual(receiver.artworkDisplayQuality, .preview)
+    }
+
+
+    @MainActor
+    func testRoundTrip() async throws {
+        let delegate = AlbumArtReceiverTestDelegate()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let receiver = AlbumArtReceiver(delegate: delegate, cacheDirectory: root)
+        receiver.reuseRecentChecks = true
+        var now: TimeInterval = 10
+        receiver.validationClock = { now }
+        let id = "audit-" + UUID().uuidString
+        delegate.trackID = id
+        receiver.handleIdentity(id:id)
+        defer { receiver.clearCurrentIdentity(reason:"audit") }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size:CGSize(width: 780, height: 780),format:format).image { c in
+            UIColor.systemPurple.setFill()
+            c.fill(CGRect(x:0,y:0,width:390,height:780))
+            UIColor.systemOrange.setFill()
+            c.fill(CGRect(x:390,y:0,width:390,height:780))
+        }
+        let data = try XCTUnwrap(image.jpegData(compressionQuality:0.8))
+        let saved = expectation(description: "saved")
+        delegate.onLog = { line in
+            if line.contains("[AlbumArtCache] saved id=\(id) quality=hq") {
+                print("PROBE saved",line)
+                saved.fulfill()
+            }
+        }
+        receiver.handleLegacyStart(id:id,quality:"hq",size:data.count,chunks:1)
+        receiver.handleLegacyChunk(id:id,quality:"hq",index:0,base64:data.base64EncodedString())
+        receiver.handleLegacyEnd(id:id,quality:"hq")
+        await fulfillment(of:[saved],timeout:5)
+        for n in 1...8 {
+            if n == 5 || n == 6 { now += 30 }
+            if n <= 5 {
+                delegate.trackID = "fixture-b"
+                receiver.handleIdentity(id:delegate.trackID)
+                delegate.trackID = id
+            } else if n == 7 {
+                receiver.resetForReconnect(reason: "new session")
+            } else if n == 8 {
+                // A smaller replacement under the same ID invalidates a recent HQ success.
+                let replacement = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 300),
+                    format: format).image { _ in image.draw(in: CGRect(x: 0, y: 0, width: 300, height: 300)) }
+                let replaced = expectation(description: "same ID replacement")
+                delegate.onLog = { if $0.contains("[AlbumArtCache] saved id=\(id) quality=hq") { replaced.fulfill() } }
+                receiver.replaceFixtureArtwork(id: id, image: replacement)
+                await fulfillment(of: [replaced], timeout: 4)
+            }
+            delegate.commands.removeAll()
+            let command = expectation(description:"request or skip")
+            var emitted = false
+            delegate.onCommand = { cmd, extra in
+                guard !emitted, extra["id"] as? String == id else { return }
+                emitted = true
+                print("PROBE round=\(n) command=\(cmd) quality=\(extra["quality"] ?? "-") force=\(extra["forceRefresh"] ?? false)")
+                command.fulfill()
+            }
+            let reads = receiver.validationReads
+            receiver.handleIdentity(id:id)
+            receiver.handleOffer(id:id)
+            XCTAssertEqual(receiver.validationReads, reads + 1)
+            await fulfillment(of:[command],timeout:4)
+            XCTAssertEqual(receiver.artworkDisplayQuality, .hq)
+            if (2...4).contains(n) {
+                XCTAssertTrue(delegate.commands.contains { $0.command == "ALBUM_ART_SKIP" })
+                XCTAssertFalse(delegate.commands.contains { $0.command == "ALBUM_ART_REQUEST" })
+                continue
+            }
+            XCTAssertTrue(delegate.commands.contains { $0.command == "ALBUM_ART_REQUEST" && ($0.extra["forceRefresh"] as? Bool) == true })
+            if n == 8 {
+                delegate.commands.removeAll()
+                XCTAssertTrue(receiver.forceRefreshCurrentAlbumArt())
+                XCTAssertTrue(delegate.commands.contains { $0.command == "ALBUM_ART_REQUEST" &&
+                    ($0.extra["forceRefresh"] as? Bool) == true })
+                break
+            }
+            let preview = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 390, height: 390),
+                format: format).image { _ in image.draw(in: CGRect(x: 0, y: 0, width: 390, height: 390)) }
+                .jpegData(compressionQuality: 0.8))
+            let previewSaved = expectation(description: "preview")
+            delegate.onLog = { if $0.contains("[AlbumArtCache] saved id=\(id) quality=preview") { previewSaved.fulfill() } }
+            receiver.handleLegacyStart(id:id,quality:"preview",size:preview.count,chunks:1)
+            receiver.handleLegacyChunk(id:id,quality:"preview",index:0,base64:preview.base64EncodedString())
+            receiver.handleLegacyEnd(id:id,quality:"preview")
+            await fulfillment(of:[previewSaved],timeout:5)
+            delegate.onCommand = nil
+            let again = expectation(description:"saved again")
+            delegate.onLog = { if $0.contains("[AlbumArtCache] saved id=\(id) quality=hq") { again.fulfill() } }
+            receiver.handleLegacyStart(id:id,quality:"hq",size:data.count,chunks:1)
+            receiver.handleLegacyChunk(id:id,quality:"hq",index:0,base64:data.base64EncodedString())
+            receiver.handleLegacyEnd(id:id,quality:"hq")
+            await fulfillment(of:[again],timeout:5)
+        }
+    }
+}
+
+
+final class OriginalArtworkStoreTests: XCTestCase {
+    func testLookupRatioIsSampledWithoutRescanning() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = OriginalArtworkStore(directory: dir)
+        let key = String(repeating: "a", count: 64)
+        for index in 1...128 {
+            let rate = store.record(key, hit: index <= 32)
+            if index == 64 { XCTAssertEqual(rate, 0.5) }
+            else if index == 128 { XCTAssertEqual(rate, 0.25) }
+            else { XCTAssertNil(rate) }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dir.path))
+    }
+
+    func testExactLimitsAndReplacementDuringCollection() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let id = String(repeating: "d", count: 64)
+        let file = dir.appendingPathComponent(id + ".jpg")
+        try Data([1, 2, 3]).write(to: file)
+        let exact = OriginalArtworkStore(directory: dir, maxIDs: 1, maxBytes: 3)
+        XCTAssertFalse(try exact.audit(allowDeletion: true, recoverable: { _ in true }, protected: { _ in false }).over)
+        let over = OriginalArtworkStore(directory: dir, maxIDs: 1, maxBytes: 2)
+        var replaced = false
+        let result = try over.audit(allowDeletion: true, recoverable: { _ in true }, protected: { _ in
+            if !replaced {
+                replaced = true
+                try? Data([4, 5, 6, 7]).write(to: file, options: .atomic)
+            }
+            return false
+        })
+        XCTAssertEqual(result.removed, 0)
+        XCTAssertTrue(result.over)
+        XCTAssertEqual(result.bytes, 4)
+        XCTAssertEqual(try Data(contentsOf: file), Data([4, 5, 6, 7]))
+    }
+
+    func testProtectionLimitsAndPartialFailure() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let ids = ["a","b","c"].map { String(repeating: $0, count: 64) }
+        func put(_ name: String) throws {
+            let url = dir.appendingPathComponent(name)
+            try Data([1, 2, 3]).write(to: url)
+            try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1)], ofItemAtPath: url.path)
+        }
+        for id in ids { try put(id + "_hq.jpg"); try put(id + "_hq.json") }
+        try put("unknown")
+        try put(ids[0] + "_enhanced.jpg")
+        try fm.createSymbolicLink(at: dir.appendingPathComponent(ids[1] + "_preview.jpg"),
+                                  withDestinationURL: dir.appendingPathComponent("unknown"))
+        let store = OriginalArtworkStore(directory: dir, maxIDs: 2, maxBytes: 12)
+        let report = try store.audit()
+        XCTAssertTrue(report.over)
+        XCTAssertEqual(report.bytes, 18)
+        XCTAssertEqual(report.removed, 0)
+        XCTAssertEqual(try store.audit(allowDeletion: true).removed, 0)
+        let partial = try store.audit(allowDeletion: true, batch: 1, recoverable: { _ in true },
+            protected: { $0 == ids[0] }, remove: { url in
+                if url.pathExtension == "json" { throw CocoaError(.fileWriteUnknown) }
+                try fm.removeItem(at: url)
+            })
+        XCTAssertEqual(partial.failures, 1)
+        XCTAssertEqual(try OriginalArtworkStore(directory: dir).audit().bytes, partial.bytes)
+        let result = try store.audit(allowDeletion: true, recoverable: { _ in true }, protected: { $0 == ids[0] })
+        XCTAssertFalse(result.over)
+        XCTAssertEqual(result.count, 1)
+        XCTAssertTrue(fm.fileExists(atPath: dir.appendingPathComponent(ids[0] + "_hq.jpg").path))
+        XCTAssertTrue(fm.fileExists(atPath: dir.appendingPathComponent(ids[1] + "_preview.jpg").path))
+    }
+}
+
+// Frozen pre-optimization implementation for paired CPU and exact-output tests.
+private enum BaselineKaraokeResolver {
+    static func resolve(
+        text: String,
+        words: [LyricWord],
+        positionMs: Int64?,
+        fallbackProgress: Double,
+        lookAheadMs: Int64 = 0
+    ) -> KaraokeHighlightResult {
+        let characters = Array(text)
+        let count = characters.count
+        guard count > 0 else {
+            return KaraokeHighlightResult(
+                highlightedText: "",
+                remainingText: "",
+                highlightedCharacterCount: 0,
+                highlightedCharacterProgress: 0,
+                totalCharacterCount: 0
+            )
+        }
+        let highlightProgress: Double
+        if let positionMs, !words.isEmpty {
+            highlightProgress = wordHighlightProgress(
+                textCharacters: characters,
+                words: words,
+                positionMs: positionMs + max(lookAheadMs, 0)
+            )
+        } else {
+            let boundedProgress = min(max(fallbackProgress, 0), 1)
+            highlightProgress = Double(count) * boundedProgress
+        }
+        let boundedHighlightProgress = min(max(highlightProgress, 0), Double(count))
+        let highlightCount = Int(boundedHighlightProgress.rounded(.down))
+        return KaraokeHighlightResult(
+            highlightedText: String(characters.prefix(highlightCount)),
+            remainingText: String(characters.dropFirst(highlightCount)),
+            highlightedCharacterCount: highlightCount,
+            highlightedCharacterProgress: boundedHighlightProgress,
+            totalCharacterCount: count
+        )
+    }
+
+    private static func wordHighlightProgress(
+        textCharacters: [Character],
+        words: [LyricWord],
+        positionMs: Int64
+    ) -> Double {
+        var searchStart = 0
+        var completedEnd = 0
+        for word in words {
+            let wordCharacters = Array(word.text)
+            guard !wordCharacters.isEmpty else { continue }
+            let wordStart = find(
+                wordCharacters,
+                in: textCharacters,
+                startingAt: searchStart
+            ) ?? min(searchStart, textCharacters.count)
+            let wordEnd = min(wordStart + wordCharacters.count, textCharacters.count)
+            guard positionMs >= word.startMs else {
+                return Double(min(completedEnd, textCharacters.count))
+            }
+            let durationMs = max(word.durationMs, 1)
+            let elapsedMs = positionMs - word.startMs
+            if elapsedMs < durationMs {
+                let fraction = min(max(Double(elapsedMs) / Double(durationMs), 0), 1)
+                let partialProgress = Double(wordStart) +
+                    Double(max(wordEnd - wordStart, 0)) * fraction
+                return min(
+                    max(partialProgress, Double(completedEnd)),
+                    Double(textCharacters.count)
+                )
+            }
+            completedEnd = max(completedEnd, wordEnd)
+            searchStart = wordEnd
+        }
+        return Double(textCharacters.count)
+    }
+
+    private static func find(
+        _ needle: [Character],
+        in haystack: [Character],
+        startingAt start: Int
+    ) -> Int? {
+        guard !needle.isEmpty,
+              start < haystack.count,
+              needle.count <= haystack.count else { return nil }
+        let lastStart = haystack.count - needle.count
+        guard start <= lastStart else { return nil }
+        for index in start...lastStart {
+            if haystack[index..<(index + needle.count)].elementsEqual(needle) {
+                return index
+            }
+        }
+        return nil
+    }
 }

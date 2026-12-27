@@ -14,6 +14,13 @@ internal data class LyricTapResult(
 internal object LyricBrowsePolicy {
     private const val RELEASE_GUARD_MS = 250L
 
+    // LazyColumn measures offsets from the end of its leading content padding.
+    // For an oversized row keep the original text at the top, not above the viewport.
+    fun followOffsetPx(viewport: Int, leadingPadding: Int, row: Int): Int {
+        if (row <= 0) return 0
+        return -(viewport / 2 - leadingPadding - row / 2).coerceAtLeast(0)
+    }
+
     fun canActivate(isScrolling: Boolean, lastScrollEndMs: Long, nowMs: Long): Boolean =
         !isScrolling && (lastScrollEndMs == Long.MIN_VALUE ||
             (nowMs >= lastScrollEndMs && nowMs - lastScrollEndMs >= RELEASE_GUARD_MS))

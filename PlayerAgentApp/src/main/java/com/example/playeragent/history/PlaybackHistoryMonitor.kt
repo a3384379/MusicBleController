@@ -14,15 +14,17 @@ import java.util.concurrent.atomic.AtomicReference
 class PlaybackHistoryMonitor(
     context: Context,
     private val logger: (String) -> Unit,
-    executionHub: PlayerAgentExecutionHub? = null
+    executionHub: PlayerAgentExecutionHub? = null,
+    private val repository: PlaybackHistoryRepository = PlaybackHistoryRepository(context),
+    sample: (() -> FastPlaybackSnapshot?)? = null
 ) {
     private val appContext = context.applicationContext
-    private val repository = PlaybackHistoryRepository(appContext)
     private val reader = PlaybackStateReader(
         context = appContext,
         logger = logger,
         includeLyric = false
     )
+    private val samplePlayback = sample ?: reader::readFastPlaybackSnapshot
     private val ownsExecutor = executionHub == null
     private val scheduler: ScheduledExecutorService =
         executionHub?.scheduled ?: Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -30,7 +32,7 @@ class PlaybackHistoryMonitor(
                 isDaemon = true
             }
         }
-    private val worker: ExecutorService = executionHub?.maintenance ?: scheduler
+    private val worker: ExecutorService = executionHub?.historySample ?: scheduler
 
     @Volatile
     private var running = false
@@ -42,7 +44,7 @@ class PlaybackHistoryMonitor(
     private var nextTickDelayMs: Long = PlaybackHistorySamplingPolicy.IDLE_INTERVAL_MS
     private var lastUpsertSignature: TrackUpsertSignature? = null
 
-    fun start() {
+    @Synchronized fun start() {
         if (running) {
             return
         }
@@ -52,7 +54,7 @@ class PlaybackHistoryMonitor(
         logger("[History] monitor started")
     }
 
-    fun stop() {
+    @Synchronized fun stop() {
         if (!running) {
             return
         }
@@ -64,15 +66,16 @@ class PlaybackHistoryMonitor(
                 endActiveSession(EndReason.SERVICE_STOPPED)
                 updateStatus()
             }.onFailure {
-                logger("[History] stop flush failed error=${it.message}")
+                logger("[History] stop flush failed error=$it")
             }
+            reader.close()
         }
         if (ownsExecutor) scheduler.shutdown()
-        reader.close()
-        logger("[History] monitor stopped")
+        logger("[History] monitor stopped, final write queued")
     }
 
-    private fun scheduleTick(delayMs: Long) {
+    @Synchronized private fun scheduleTick(delayMs: Long) {
+        if (!running || scheduler.isShutdown) return
         scheduledFuture = scheduler.schedule(
             {
                 runCatching { worker.execute(::safeTick) }
@@ -103,7 +106,7 @@ class PlaybackHistoryMonitor(
         }
         val nowWallMs = System.currentTimeMillis()
         val nowElapsedMs = SystemClock.elapsedRealtime()
-        val snapshot = reader.readFastPlaybackSnapshot()
+        val snapshot = samplePlayback()
         nextTickDelayMs = PlaybackHistorySamplingPolicy.intervalMs(
             snapshot = snapshot,
             hasActiveSession = activeSession != null

@@ -10,6 +10,49 @@ import org.junit.Test
 
 class CurrentWordPushEngineTest {
     @Test
+    fun reconnectTimerLeavesControlLaneFreeAndRejectsSupersededSubscriptions() {
+        var now = 0L
+        val timers = mutableMapOf<Any, Pair<Long, Runnable>>()
+        val scheduler = ReconnectTail({ now }, { link, due, runnable ->
+            timers[link] = due to runnable
+            true
+        }, { timers.remove(it) })
+        var live = Any()
+        val old = live
+        var sends = 0
+        assertTrue(scheduler.schedule(old, { live === old }) { sends++ })
+        assertTrue(scheduler.schedule(Any(), { true }) { sends++ })
+        for (time in listOf(0L, 100L, 250L, 349L)) {
+            now = time
+            assertTrue(timers.values.all { it.first > now })
+            assertEquals(0, sends)
+        }
+        live = Any()
+        now = 350
+        timers.values.filter { it.first <= now }.forEach { it.second.run() }
+        assertEquals(1, sends)
+        val closed = ReconnectTail({ now }, { _, _, _ -> false }, {})
+        assertTrue(!closed.schedule(live, { true }) { error("closed handler") })
+    }
+
+    @Test
+    fun simultaneousControllersShareOnlyTheSameReconnectWord() {
+        var now = 1000L
+        var sent = 0
+        val engine = CurrentWordPushEngine(logger = {}, sendStatusMessage = { sent++; true },
+            expectedGeneration = { 7L },
+            currentWordEligibility = { eligible(word(1000, 1)) },
+            elapsedRealtime = { now })
+        engine.pushCurrentWord("reconnect_sync", true)
+        now += 20
+        engine.pushCurrentWord("reconnect_sync", true)
+        assertEquals(1, sent)
+        now += 350
+        engine.pushCurrentWord("reconnect_sync", true)
+        assertEquals(2, sent)
+    }
+
+    @Test
     fun eligibleSnapshotPublishesImmediatelyAfterGenerationObservation() {
         var sent = 0
         val engine = CurrentWordPushEngine(

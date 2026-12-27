@@ -6,6 +6,10 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.LruCache
 import com.example.controllerapp.model.ArtworkQuality
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -22,7 +26,7 @@ data class CachedArtwork(
     val requiresRefresh: Boolean
 )
 
-class ArtworkCache(context: Context) {
+class ArtworkCache(context: Context, private val beforeWrite: () -> Unit = {}) {
     private val directory = File(context.filesDir, "album_art_cache").apply { mkdirs() }
     private val memory = object : LruCache<String, CachedArtwork>(32 * 1024) {
         override fun sizeOf(key: String, value: CachedArtwork): Int =
@@ -58,6 +62,7 @@ class ArtworkCache(context: Context) {
             .mapNotNull { quality -> memory.get(key(artworkId, quality, maximumPixelSize)) }
             .firstOrNull()
 
+    @Synchronized
     private fun loadOnIo(
         artworkId: String,
         quality: ArtworkQuality,
@@ -96,66 +101,101 @@ class ArtworkCache(context: Context) {
                 STABLE_REFRESH_MS
             )
         )
-        memory.put(key, cached)
+        synchronized(memory) {
+            memory.get(key)?.let { return it }
+            memory.put(key, cached)
+        }
         trimDecodedEntries()
         return cached
     }
 
-    suspend fun store(
-        artworkId: String,
-        quality: ArtworkQuality,
-        data: ByteArray,
-        bitmap: Bitmap,
-        maximumPixelSize: Int,
-        source: String = "ble"
-    ) = withContext(Dispatchers.IO) {
-        if (ArtworkPlaceholderPolicy.isLikelyPlaceholder(bitmap)) return@withContext
+    private val pending = linkedMapOf<Pair<String, ArtworkQuality>, () -> Unit>()
+    private var writing = false
+
+    // Only called after placeholder, transfer identity and quality checks.
+    fun store(scope: CoroutineScope, artworkId: String, quality: ArtworkQuality,
+              data: ByteArray, bitmap: Bitmap, maximumPixelSize: Int) {
+        memory.put(key(artworkId, quality, maximumPixelSize),
+            CachedArtwork(bitmap, quality, System.currentTimeMillis(), false))
+        trimDecodedEntries()
+        val width = bitmap.width
+        val height = bitmap.height
+        synchronized(pending) {
+            pending[artworkId to quality] = { persist(artworkId, quality, data, width, height) }
+            if (pending.size > 8) {
+                pending.remove(pending.keys.first())
+                android.util.Log.w("ArtworkCache", "Dropped oldest pending disk write")
+            }
+            if (writing) return
+            writing = true
+        }
+        scope.launch(Dispatchers.IO) {
+            while (isActive && persistNext()) {
+                // Release the disk lock between writes so reads and clears can interleave.
+            }
+        }
+    }
+
+    @Synchronized
+    private fun persistNext(): Boolean {
+        val write = synchronized(pending) {
+            if (pending.isEmpty()) {
+                writing = false
+                return false
+            }
+            pending.remove(pending.keys.first())!!
+        }
+        try {
+            beforeWrite()
+            write()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("ArtworkCache", "Could not persist artwork", e)
+        }
+        return true
+    }
+
+    private fun persist(artworkId: String, quality: ArtworkQuality, data: ByteArray,
+                        width: Int, height: Int) {
         directory.mkdirs()
         val image = imageFile(artworkId, quality)
         val metadata = metadataFile(artworkId, quality)
-        val imageTemp = File(image.parentFile, "${image.name}.tmp")
-        val metadataTemp = File(metadata.parentFile, "${metadata.name}.tmp")
-        FileOutputStream(imageTemp).use { it.write(data) }
-        val refreshAfter = if (source == "notificationLargeIcon") {
-            TRANSIENT_REFRESH_MS
-        } else {
-            STABLE_REFRESH_MS
-        }
-        metadataTemp.writeText(
-            JSONObject()
-                .put("version", 1)
-                .put("artworkId", artworkId)
-                .put("quality", quality.name)
-                .put("source", source)
-                .put("createdAtMs", System.currentTimeMillis())
-                .put("refreshAfterMs", refreshAfter)
-                .put("width", bitmap.width)
-                .put("height", bitmap.height)
-                .put("bytes", data.size)
-                .toString()
-        )
-        if (!imageTemp.renameTo(image)) {
-            image.delete()
-            imageTemp.renameTo(image)
-        }
-        if (!metadataTemp.renameTo(metadata)) {
-            metadata.delete()
-            metadataTemp.renameTo(metadata)
-        }
-        memory.put(
-            key(artworkId, quality, maximumPixelSize),
-            CachedArtwork(
-                bitmap = bitmap,
-                quality = quality,
-                createdAtMs = System.currentTimeMillis(),
-                requiresRefresh = false
+        val suffix = ".${java.util.UUID.randomUUID()}.tmp"
+        val imageTemp = File(directory, image.name + suffix)
+        val metadataTemp = File(directory, metadata.name + suffix)
+        try {
+            FileOutputStream(imageTemp).use { it.write(data) }
+            metadataTemp.writeText(
+                JSONObject()
+                    .put("version", 1)
+                    .put("artworkId", artworkId)
+                    .put("quality", quality.name)
+                    .put("source", "ble")
+                    .put("createdAtMs", System.currentTimeMillis())
+                    .put("refreshAfterMs", STABLE_REFRESH_MS)
+                    .put("width", width)
+                    .put("height", height)
+                    .put("bytes", data.size)
+                    .toString()
             )
-        )
-        trimDecodedEntries()
+            if (!metadata.delete() && metadata.exists()) throw java.io.IOException("metadata invalidation")
+            if (!imageTemp.renameTo(image)) throw java.io.IOException("image rename")
+            if (!metadataTemp.renameTo(metadata)) throw java.io.IOException("metadata rename")
+        } finally {
+            imageTemp.delete()
+            metadataTemp.delete()
+        }
         trimDisk()
     }
 
     suspend fun remove(artworkId: String) = withContext(Dispatchers.IO) {
+        removeOnIo(artworkId)
+    }
+
+    @Synchronized
+    private fun removeOnIo(artworkId: String) {
+        synchronized(pending) { pending.keys.removeAll { it.first == artworkId } }
         ArtworkQuality.entries.forEach { quality ->
             imageFile(artworkId, quality).delete()
             metadataFile(artworkId, quality).delete()
@@ -185,11 +225,11 @@ class ArtworkCache(context: Context) {
 
     private fun trimDisk() {
         val files = directory.listFiles { file -> file.extension == "jpg" }
-            ?.sortedBy(File::lastModified)
             .orEmpty()
         var bytes = files.sumOf(File::length)
         var count = files.size
-        files.forEach { file ->
+        if (count <= MAX_DISK_FILES && bytes <= MAX_DISK_BYTES) return
+        files.map { it to it.lastModified() }.sortedBy { it.second }.forEach { (file, _) ->
             if (count <= MAX_DISK_FILES && bytes <= MAX_DISK_BYTES) return
             bytes -= file.length()
             count -= 1
@@ -208,7 +248,6 @@ class ArtworkCache(context: Context) {
         "$artworkId|${quality.name}|$maximumPixelSize"
 
     companion object {
-        private const val TRANSIENT_REFRESH_MS = 30 * 60 * 1_000L
         private const val STABLE_REFRESH_MS = 24 * 60 * 60 * 1_000L
         private const val HARD_TTL_MS = 30 * 24 * 60 * 60 * 1_000L
         private const val MAX_DISK_FILES = 500
@@ -306,6 +345,7 @@ object ArtworkEnhancer {
             scaled.getPixels(source, 0, width, 0, 0, width, height)
             val output = source.copyOf()
             for (y in 1 until height - 1) {
+                ensureActive()
                 for (x in 1 until width - 1) {
                     val index = y * width + x
                     val center = source[index]

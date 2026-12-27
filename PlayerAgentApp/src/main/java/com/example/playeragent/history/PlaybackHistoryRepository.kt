@@ -6,10 +6,10 @@ import java.security.MessageDigest
 import java.util.Locale
 
 class PlaybackHistoryRepository(
-    context: Context
+    context: Context,
+    private val db: PlaybackHistoryDatabase = PlaybackHistoryDatabase.getInstance(context.applicationContext)
 ) {
     private val appContext = context.applicationContext
-    private val db = PlaybackHistoryDatabase.getInstance(appContext)
     private val trackDao = db.trackDao()
     private val sessionDao = db.playSessionDao()
 
@@ -133,10 +133,11 @@ class PlaybackHistoryRepository(
     }
 
     fun getRecentSessions(limit: Int): List<HistorySessionRow> {
-        return sessionDao.getRecentSessions(beforeSessionId = null, limit = limit.coerceIn(1, 50))
+        return sessionDao.getLatestSessions(limit.coerceIn(1, 50))
     }
 
     fun getRecentSessions(beforeSessionId: Long?, limit: Int): List<HistorySessionRow> {
+        if (beforeSessionId == null) return getRecentSessions(limit)
         return sessionDao.getRecentSessions(beforeSessionId, limit.coerceIn(1, 50))
     }
 

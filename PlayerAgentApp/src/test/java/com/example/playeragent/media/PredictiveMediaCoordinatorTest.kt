@@ -346,6 +346,35 @@ class PredictiveMediaCoordinatorTest {
         )
     }
 
+    @Test
+    fun largeQueueMaterializesOnlyTheThreeNeighborsAndPreservesBothDirections() {
+        val sample = queueSnapshot()
+        val items = List(500) { index ->
+            if (index in 249..251) sample.items[index - 249]
+            else sample.items.first().copy(queueItemId = 1000L + index)
+        }
+        var conversions = 0
+        val compact = requireNotNull(resolver.neighbors(items, 20L, currentTrack(), { it.queueItemId }) {
+            conversions++
+            it
+        })
+        assertEquals(3, conversions)
+        assertEquals(sample, compact)
+        for (direction in PredictionDirection.values()) {
+            fun resolve(snapshot: PredictionQueueSnapshot) =
+                resolver.resolve(snapshot, currentTrack(), direction, PredictionSource.MEDIA_SESSION_QUEUE)
+            assertEquals(resolve(sample), resolve(compact))
+        }
+        fun narrow(list: List<PredictionQueueItem>, id: Long) =
+            resolver.neighbors(list, id, currentTrack(), { it.queueItemId }, { it })
+        assertNull(narrow(items, 10))
+        assertNull(narrow(emptyList(), -1))
+        assertNull(narrow(items + sample.items[1], -1))
+        assertEquals(sample.items, narrow(items, -1)?.items)
+        assertEquals(2, narrow(sample.items.take(2), 20)?.items?.size)
+        assertEquals(2, narrow(sample.items.drop(1), 20)?.items?.size)
+    }
+
     private fun queueSnapshot(): PredictionQueueSnapshot {
         return PredictionQueueSnapshot(
             activeQueueItemId = 20L,

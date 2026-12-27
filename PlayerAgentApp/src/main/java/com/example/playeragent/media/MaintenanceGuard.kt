@@ -20,10 +20,32 @@ data class MaintenanceGuardSnapshot(
     val maintenanceBlockedCount: Int
 )
 
-object MaintenanceGuard {
-    private const val TRACK_CHANGED_WINDOW_MS = 8_000L
-    private const val FULL_LYRICS_WINDOW_MS = 5_000L
-    private const val YIELD_SLEEP_MS = 250L
+private val windowTimer by lazy {
+    java.util.concurrent.ScheduledThreadPoolExecutor(1) { task ->
+        Thread(task, "MaintenanceWindow").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+}
+
+object MaintenanceGuard : MaintenanceWindows(
+    { System.nanoTime() / 1_000_000L },
+    { delay, task ->
+        val future = windowTimer.schedule(Runnable { task() }, delay, java.util.concurrent.TimeUnit.MILLISECONDS)
+        val cancel: () -> Unit = { future.cancel(false) }
+        cancel
+    }
+)
+
+open class MaintenanceWindows internal constructor(
+    private val clock: () -> Long,
+    private val schedule: (Long, () -> Unit) -> (() -> Unit)
+) {
+    private var timerRevision = 0L
+    private var cancelTimer: (() -> Unit)? = null
+    private var parseToken: Any? = null
+
+    private val TRACK_CHANGED_WINDOW_MS = 8_000L
+    private val FULL_LYRICS_WINDOW_MS = 5_000L
+    private val YIELD_SLEEP_MS = 250L
 
     private val lock = Any()
     private val pausedTasks = linkedSetOf<String>()
@@ -35,7 +57,6 @@ object MaintenanceGuard {
     private var windowStartedAt: Long = 0L
     private var protectedUntil: Long = 0L
     private var currentParseTrackId: String? = null
-    private var currentParseStartedAt: Long = 0L
     private var blockingTask: String? = null
     private var lastPauseAt: Long = 0L
     private var lastResumeAt: Long = 0L
@@ -52,36 +73,43 @@ object MaintenanceGuard {
         startRealtimeWindow("get_full_lyrics", trackId, FULL_LYRICS_WINDOW_MS, logger)
     }
 
-    fun onCurrentTrackParseStart(trackId: String, logger: (String) -> Unit) {
+    fun onCurrentTrackParseStart(trackId: String, logger: (String) -> Unit): Any {
+        val token = Any()
         synchronized(lock) {
-            currentParseTrackId = trackId
-            currentParseStartedAt = System.currentTimeMillis()
-            if (!isActiveLocked(currentParseStartedAt) && trackId.isNotBlank()) {
-                startRealtimeWindowLocked(
-                    reason = "lyrics_parse",
-                    trackId = trackId,
-                    durationMs = TRACK_CHANGED_WINDOW_MS,
-                    now = currentParseStartedAt,
-                    logger = logger
-                )
+            if (activeTrackId != null && !trackIdMatchesLocked(trackId, activeTrackId)) return token
+            val now = clock()
+            if (!isActiveLocked(now)) {
+                startRealtimeWindowLocked("lyrics_parse", trackId, TRACK_CHANGED_WINDOW_MS, now, logger)
             }
+            parseToken = token
+            currentParseTrackId = trackId
         }
         logger("[MaintenanceGuard] current track parse priority=high trackId=$trackId")
+        return token
     }
 
-    fun onCurrentTrackParseEnd(trackId: String, lyricsReady: Boolean, logger: (String) -> Unit) {
-        val listenersToRun = synchronized(lock) {
-            if (trackIdMatchesLocked(trackId, currentParseTrackId)) {
-                currentParseTrackId = null
-                currentParseStartedAt = 0L
-            }
-            if (lyricsReady && trackIdMatchesLocked(trackId, activeTrackId)) {
-                endRealtimeWindowLocked("lyrics_ready", trackId, logger)
-            } else {
-                emptyList()
-            }
+    fun onCurrentTrackParseEnd(token: Any, lyricsReady: Boolean, logger: (String) -> Unit) {
+        val listeners = synchronized(lock) {
+            if (token !== parseToken) return
+            parseToken = null
+            currentParseTrackId = null
+            if (lyricsReady) endRealtimeWindowLocked("lyrics_ready", activeTrackId.orEmpty(), logger)
+            else expireIfNeededLocked(logger).orEmpty()
         }
-        listenersToRun.forEach { it.invokeSafely() }
+        listeners.forEach { it.invokeSafely() }
+    }
+
+    private fun armLocked(logger: (String) -> Unit) {
+        cancelTimer?.invoke()
+        val revision = ++timerRevision
+        cancelTimer = schedule((protectedUntil - clock()).coerceAtLeast(0)) expiry@{
+            val callbacks = synchronized(lock) {
+                if (revision != timerRevision) return@expiry
+                if (clock() < protectedUntil) armLocked(logger)
+                expireIfNeededLocked(logger)
+            }
+            callbacks?.forEach { it.invokeSafely() }
+        }
     }
 
     fun shouldDeferMaintenance(
@@ -93,7 +121,7 @@ object MaintenanceGuard {
         }
         listenersToRun?.forEach { it.invokeSafely() }
         synchronized(lock) {
-            val now = System.currentTimeMillis()
+            val now = clock()
             if (!isActiveLocked(now)) {
                 return false
             }
@@ -110,7 +138,7 @@ object MaintenanceGuard {
 
     fun currentTrackHasPriority(trackId: String, songKey: String = ""): Boolean {
         synchronized(lock) {
-            val now = System.currentTimeMillis()
+            val now = clock()
             if (!isActiveLocked(now)) {
                 return false
             }
@@ -134,13 +162,13 @@ object MaintenanceGuard {
             }
             listenersToRun?.forEach { it.invokeSafely() }
             val shouldPause = synchronized(lock) {
-                isActiveLocked(System.currentTimeMillis())
+                isActiveLocked(clock())
             }
             if (!shouldPause) {
                 if (pausedLogged) {
                     synchronized(lock) {
                         pausedTasks -= task.name
-                        lastResumeAt = System.currentTimeMillis()
+                        lastResumeAt = clock()
                     }
                     logger("[MaintenanceGuard] resume task=${task.name} reason=realtime_window_end")
                 }
@@ -151,29 +179,35 @@ object MaintenanceGuard {
                 synchronized(lock) {
                     pausedTasks += task.name
                     blockingTask = task.name
-                    lastPauseAt = System.currentTimeMillis()
+                    lastPauseAt = clock()
                     maintenancePausedCount += 1
                 }
                 logger("[MaintenanceGuard] pause task=${task.name} reason=realtime_window")
             }
-            runCatching { Thread.sleep(YIELD_SLEEP_MS) }
+            try {
+                Thread.sleep(YIELD_SLEEP_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
         }
     }
 
     fun snapshot(maintenanceBusy: Boolean = QrcMaintenanceCoordinator.isRunning()): MaintenanceGuardSnapshot {
         synchronized(lock) {
+            val wallOffset = System.currentTimeMillis() - clock()
             return MaintenanceGuardSnapshot(
-                realtimeWindowActive = isActiveLocked(System.currentTimeMillis()),
+                realtimeWindowActive = isActiveLocked(clock()),
                 activeTrackId = activeTrackId,
                 windowReason = windowReason,
-                windowStartedAt = windowStartedAt,
-                protectedUntil = protectedUntil,
+                windowStartedAt = if (windowStartedAt == 0L) 0L else windowStartedAt + wallOffset,
+                protectedUntil = if (protectedUntil == 0L) 0L else protectedUntil + wallOffset,
                 pausedTasks = pausedTasks.toList(),
                 deferredTasks = deferredTasks.toList(),
                 maintenanceBusy = maintenanceBusy,
                 blockingTask = blockingTask,
-                lastPauseAt = lastPauseAt,
-                lastResumeAt = lastResumeAt,
+                lastPauseAt = if (lastPauseAt == 0L) 0L else lastPauseAt + wallOffset,
+                lastResumeAt = if (lastResumeAt == 0L) 0L else lastResumeAt + wallOffset,
                 realtimeWindowCount = realtimeWindowCount,
                 maintenancePausedCount = maintenancePausedCount,
                 maintenanceDeferredCount = maintenanceDeferredCount,
@@ -183,7 +217,7 @@ object MaintenanceGuard {
     }
 
     fun addWindowEndListener(listener: () -> Unit) {
-        finishListeners += listener
+        finishListeners.addIfAbsent(listener)
     }
 
     fun removeWindowEndListener(listener: () -> Unit) {
@@ -197,7 +231,7 @@ object MaintenanceGuard {
         logger: (String) -> Unit
     ) {
         synchronized(lock) {
-            startRealtimeWindowLocked(reason, trackId, durationMs, System.currentTimeMillis(), logger)
+            startRealtimeWindowLocked(reason, trackId, durationMs, clock(), logger)
         }
     }
 
@@ -208,6 +242,11 @@ object MaintenanceGuard {
         now: Long,
         logger: (String) -> Unit
     ) {
+        if (reason == "track_changed") {
+            currentParseTrackId = null
+            parseToken = null
+            protectedUntil = 0
+        }
         val wasActive = isActiveLocked(now)
         val previousTrackId = activeTrackId
         val normalizedTrackId = trackId.ifBlank { activeTrackId.orEmpty() }
@@ -219,14 +258,15 @@ object MaintenanceGuard {
             logger("[MaintenanceGuard] realtime window start reason=$reason trackId=$normalizedTrackId")
         }
         protectedUntil = maxOf(protectedUntil, now + durationMs)
+        armLocked(logger)
     }
 
     private fun expireIfNeededLocked(logger: (String) -> Unit): List<() -> Unit>? {
-        val now = System.currentTimeMillis()
-        if (windowStartedAt <= 0L) {
+        val now = clock()
+        if (windowReason == null) {
             return null
         }
-        if (protectedUntil > 0L && now > protectedUntil && currentParseTrackId.isNullOrBlank()) {
+        if (now >= protectedUntil && parseToken == null) {
             return endRealtimeWindowLocked("timeout", activeTrackId.orEmpty(), logger)
         }
         return null
@@ -237,9 +277,10 @@ object MaintenanceGuard {
         trackId: String,
         logger: (String) -> Unit
     ): List<() -> Unit> {
-        if (!isActiveLocked(System.currentTimeMillis())) {
-            return emptyList()
-        }
+        if (windowReason == null) return emptyList()
+        timerRevision++
+        cancelTimer?.invoke()
+        cancelTimer = null
         val endedTrackId = trackId.ifBlank { activeTrackId.orEmpty() }
         logger("[MaintenanceGuard] realtime window end reason=$reason trackId=$endedTrackId")
         activeTrackId = null
@@ -247,13 +288,12 @@ object MaintenanceGuard {
         windowStartedAt = 0L
         protectedUntil = 0L
         currentParseTrackId = null
-        currentParseStartedAt = 0L
         blockingTask = null
         return finishListeners.toList()
     }
 
     private fun isActiveLocked(now: Long): Boolean {
-        return protectedUntil > now || currentParseTrackId?.isNotBlank() == true
+        return (windowReason != null && protectedUntil > now) || parseToken != null
     }
 
     private fun trackIdMatchesLocked(left: String?, right: String?): Boolean {

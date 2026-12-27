@@ -302,6 +302,62 @@ class PlaybackHistoryCoordinatorTest {
         runCurrent()
     }
 
+    @Test fun latestPageIsTemporaryAndNeverAdvancesSince() = runTest {
+        for (size in listOf(0, 1, 19, 20, 21, 199, 200, 201, 2000, 2001)) {
+            val dao = FakeDao()
+            val commands = mutableListOf<JSONObject>()
+            val controller = coordinator(dao, StandardTestDispatcher(testScheduler), commands)
+            controller.sync(previewFirst = true)
+            runCurrent()
+            val head = commands.single()
+            assertFalse(head.has("beforeSessionId"))
+            val ids = (1L..size.toLong()).toList()
+            val recent = ids.takeLast(20).reversed()
+            controller.receive(page(head, recent.map { item(it, true) }, recent.lastOrNull(), size > 20))
+            runCurrent()
+            assertEquals(recent, controller.state.value.sessions.map { it.sessionId })
+            assertNull(dao.metadata)
+            assertTrue(dao.rows.isEmpty())
+            val batches = ids.chunked(20).ifEmpty { listOf(emptyList()) }
+            batches.forEachIndexed { index, batch ->
+                assertEquals(index * 20L, commands.last().getLong("afterSessionId"))
+                controller.receive(since(commands.last(), batch.map { item(it, it == size.toLong()) }, index < batches.lastIndex))
+                runCurrent()
+                val rows = controller.state.value.sessions
+                assertEquals(ids.lastOrNull(), rows.firstOrNull()?.sessionId)
+                assertEquals(rows.size, rows.distinctBy { it.sessionId }.size)
+            }
+            finishStats(controller, commands) { runCurrent() }
+            assertEquals((size - 1L).coerceAtLeast(0), dao.metadata!!.sinceSessionId)
+            assertEquals(size, dao.rows.size)
+            assertEquals(3, commands.count { it.optString("cmd") == "GET_PLAY_STATS" })
+            controller.close()
+        }
+    }
+
+    @Test fun lateInvalidAndCancelledHeadCannotWriteOrRepeatFallback() = runTest {
+        repeat(4) { scenario ->
+            val dao = FakeDao()
+            val commands = mutableListOf<JSONObject>()
+            val controller = coordinator(dao, StandardTestDispatcher(testScheduler), commands)
+            controller.sync(true)
+            runCurrent()
+            val head = commands.single()
+            when (scenario) {
+                0 -> advanceTimeBy(4_001)
+                1 -> controller.receive(page(head, listOf(item(1), item(2)), 1, true))
+                2 -> controller.invalidate("offline")
+                else -> controller.clear()
+            }
+            controller.receive(page(head, listOf(item(2)), 2, true))
+            runCurrent()
+            assertEquals(if (scenario < 2) 2 else 1, commands.size)
+            assertTrue(controller.state.value.sessions.isEmpty())
+            assertNull(dao.metadata)
+            controller.close()
+        }
+    }
+
     private fun coordinator(dao: FakeDao, dispatcher: TestDispatcher, commands: MutableList<JSONObject>) =
         PlaybackHistoryCoordinator(dao, dispatcher, send = { command, payload ->
             commands.add(JSONObject(payload.toString()).put("cmd", command))

@@ -170,7 +170,7 @@ for raw in list_path.read_text(encoding="utf-8", errors="replace").splitlines():
         continue
     right = raw[match.end():].strip()
     state = right.split("  ")[0].strip() if right else ""
-    if "available" not in state:
+    if state.lower().split(" ", 1)[0] not in {"available", "connected"}:
         continue
     rows.append(match.group(0))
 if len(rows) == 1:

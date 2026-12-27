@@ -13,7 +13,9 @@ class QrcIncrementalPrebuildManager(
     private val currentTrackProvider: () -> CurrentTrackSnapshot? = { null },
     private val onIncrementalLyricsReady: (IncrementalLyricsReady) -> Unit = {},
     private val onBatchProcessed: (Set<String>) -> Unit = {},
-    executionHub: PlayerAgentExecutionHub? = null
+    executionHub: PlayerAgentExecutionHub? = null,
+    private val groupProcessor: ((String, Int) -> Unit)? = null,
+    private val foregroundMatch: ((String) -> Boolean)? = null
 ) {
 
     private val appContext = context.applicationContext
@@ -43,79 +45,115 @@ class QrcIncrementalPrebuildManager(
     private var failed = 0
     private var skipped = 0
 
+    private val timer = executionHub?.scheduled ?: Executors.newSingleThreadScheduledExecutor()
+    private val pending = linkedSetOf<String>()
+    private val claimed = mutableSetOf<String>()
+    private val resume: () -> Unit = { drainDeferred() }
+    private val maintenanceFinished: (MaintenanceToken) -> Unit = { drainDeferred() }
+
+    private fun drainDeferred() {
+        val ids = synchronized(pending) {
+            if (pending.isEmpty() || stopped.get() || QrcMaintenanceCoordinator.isRunning() ||
+                MaintenanceGuard.snapshot(false).realtimeWindowActive) return
+            pending.toSet().also { pending.clear() }
+        }
+        submitSlice(ids.toList())
+    }
+
+    private fun defer(ids: Collection<String>) {
+        synchronized(pending) {
+            if (stopped.get()) return
+            pending.addAll(ids)
+            MaintenanceGuard.addWindowEndListener(resume)
+            QrcMaintenanceCoordinator.addFinishListener(maintenanceFinished)
+        }
+        // Close the gap between observing a busy window and registering callbacks.
+        drainDeferred()
+    }
+
     fun processGroups(groupIds: Set<String>) {
-        val cleanGroupIds = groupIds.filter { it.isNotBlank() }.distinct()
-        if (cleanGroupIds.isEmpty() || stopped.get()) {
+        val ids = synchronized(pending) {
+            if (stopped.get()) return
+            groupIds.filter { it.isNotBlank() && claimed.add(it) }
+        }
+        submitSlice(ids)
+    }
+
+    private fun release(ids: Collection<String>) {
+        synchronized(pending) { claimed.removeAll(ids.toSet()) }
+    }
+
+    private fun submitSlice(ids: List<String>) {
+        if (ids.isEmpty() || stopped.get()) return
+        try {
+            executor.execute { processSlice(ids) }
+        } catch (e: java.util.concurrent.RejectedExecutionException) {
+            release(ids)
+            if (!stopped.get()) logger("[QrcIncremental] rejected reason=$e")
+        }
+    }
+
+    private fun processSlice(ids: List<String>) {
+        if (stopped.get()) return
+        val (foreground, background) = ids.partition(foregroundMatch ?: ::isForegroundCurrentTrackGroup)
+        val ordered = foreground + background
+        val token = QrcMaintenanceCoordinator.tryStart(
+            MaintenanceTaskType.QRC_INCREMENTAL_PREBUILD, "groups=${ids.size}", logger
+        )
+        val handled = linkedSetOf<String>()
+        var throttled = false
+        setRunning(true)
+        try {
+            for ((index, id) in ordered.withIndex()) {
+                if (stopped.get() || token?.cancelled == true) return
+                if (index >= foreground.size &&
+                    (token == null || MaintenanceGuard.snapshot(false).realtimeWindowActive)) break
+                (groupProcessor ?: ::processGroup)(id, ids.size)
+                handled.add(id)
+                if (handled.size == THROTTLE_INTERVAL) {
+                    throttled = true
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            logger("[QrcIncremental] failed reason=$e")
+            incrementFailed()
+            release(ids)
+            token?.let { QrcMaintenanceCoordinator.fail(it, e, logger) }
             return
+        } finally {
+            token?.let { QrcMaintenanceCoordinator.finish(it, logger) }
+            setRunning(false)
+            release(if (token?.cancelled == true) ids else handled)
+            if (handled.isNotEmpty() && !stopped.get() && token?.cancelled != true) {
+                runCatching { onBatchProcessed(handled) }.onFailure { logger("[QrcIncremental] callback failed: $it") }
+            }
         }
-        executor.execute {
-            if (stopped.get()) {
-                return@execute
-            }
-            // A QRC group that QQ Music has just written for the song currently
-            // playing is part of the foreground lyric path, not background cache
-            // maintenance.  Do not let a pending full-lyrics/album-art request
-            // postpone it: doing so leaves QQ Music showing lyrics while the
-            // receiver waits for the cache warm-up to finish.
-            val foregroundGroups = cleanGroupIds.filter(::isForegroundCurrentTrackGroup).toSet()
-            val token = QrcMaintenanceCoordinator.tryStart(
-                MaintenanceTaskType.QRC_INCREMENTAL_PREBUILD,
-                "groups=${cleanGroupIds.size}",
-                logger
-            )
-            if (token == null && foregroundGroups.isEmpty()) {
-                logger("[QrcIncremental] skipped reason=maintenance busy groups=${cleanGroupIds.size}")
-                cleanGroupIds.forEach { incrementSkipped() }
-                return@execute
-            }
-            setRunning(true)
-            val handledGroups = linkedSetOf<String>()
+        if (handled.size == ids.size || stopped.get() || token?.cancelled == true) return
+        val rest = ordered.drop(handled.size)
+        if (throttled) {
             try {
-                cleanGroupIds.forEachIndexed { index, groupId ->
-                    if (stopped.get() || token?.cancelled == true) {
-                        return@forEachIndexed
-                    }
-                    val isForegroundGroup = groupId in foregroundGroups
-                    if (token == null && !isForegroundGroup) {
-                        logger("[QrcIncremental] skipped background groupId=$groupId reason=maintenance busy")
-                        incrementSkipped()
-                        return@forEachIndexed
-                    }
-                    if (!isForegroundGroup && !MaintenanceGuard.yieldIfRealtimeWindow(
-                            MaintenanceTaskType.QRC_INCREMENTAL_PREBUILD,
-                            token!!,
-                            logger
-                        )
-                    ) {
-                        return@forEachIndexed
-                    }
-                    if (isForegroundGroup) {
-                        logger("[QrcIncremental] foreground bypass maintenance groupId=$groupId")
-                    }
-                    processGroup(groupId, cleanGroupIds.size)
-                    handledGroups += groupId
-                    if ((index + 1) % THROTTLE_INTERVAL == 0) {
-                        Thread.sleep(THROTTLE_SLEEP_MS)
-                    }
-                }
-            } catch (exception: Exception) {
-                logger("[QrcIncremental] failed reason=${exception.message}")
-                incrementFailed()
-                token?.let { QrcMaintenanceCoordinator.fail(it, exception, logger) }
-                return@execute
-            } finally {
-                token?.let { QrcMaintenanceCoordinator.finish(it, logger) }
-                setRunning(false)
-                if (handledGroups.isNotEmpty()) {
-                    onBatchProcessed(handledGroups)
-                }
+                timer.schedule({ submitSlice(rest) }, THROTTLE_SLEEP_MS,
+                    java.util.concurrent.TimeUnit.MILLISECONDS)
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                release(rest)
+                logger("[QrcIncremental] timer stopped")
             }
-        }
+        } else defer(rest)
     }
 
     fun stop() {
         stopped.set(true)
-        if (ownsExecutor) executor.shutdownNow()
+        synchronized(pending) {
+            pending.clear()
+            claimed.clear()
+            MaintenanceGuard.removeWindowEndListener(resume)
+            QrcMaintenanceCoordinator.removeFinishListener(maintenanceFinished)
+        }
+        if (ownsExecutor) {
+            executor.shutdownNow()
+            timer.shutdownNow()
+        }
         setRunning(false)
         QrcMaintenanceCoordinator.finishCurrentIf(
             MaintenanceTaskType.QRC_INCREMENTAL_PREBUILD,

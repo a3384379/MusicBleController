@@ -19,6 +19,12 @@ enum class LyricDisplayMode {
     ORIGINAL_ROMANIZATION,
     ALL;
 
+    fun includes(mode: String) = when (mode) {
+        "translation" -> showsTranslation
+        "romanization" -> showsRomanization
+        else -> false
+    }
+
     val showsTranslation: Boolean
         get() = this == ORIGINAL_TRANSLATION || this == ALL
 
@@ -63,7 +69,6 @@ data class ConnectionState(
     val generation: Long = 0L,
     val reconnectAttempt: Int = 0,
     val lastReconnectReason: String = "",
-    val lastNotifyElapsedMs: Long = 0L,
     val serverProtocolVersion: Int = 1,
     val serverSupportsV2: Boolean = false
 ) {
@@ -84,7 +89,21 @@ data class PlaybackState(
     val volumeMax: Int = 0,
     val receivedAtElapsedMs: Long = 0L,
     val restoredSnapshot: Boolean = false
-)
+) {
+    /** Keep the last extrapolated position, but retire the old transport's clock. */
+    internal fun freezeAt(nowElapsedMs: Long): PlaybackState =
+        if (!isPlaying) this else copy(
+            isPlaying = false,
+            positionMs = displayedPositionMs(nowElapsedMs),
+            receivedAtElapsedMs = 0L
+        )
+
+    fun displayedPositionMs(nowElapsedMs: Long): Long {
+        if (!isPlaying || receivedAtElapsedMs <= 0L) return positionMs
+        return (positionMs + nowElapsedMs - receivedAtElapsedMs)
+            .coerceIn(0L, durationMs.coerceAtLeast(0L))
+    }
+}
 
 data class LyricWord(
     val index: Int,
@@ -112,6 +131,28 @@ enum class LyricLoadingStage {
     FAILED
 }
 
+enum class SecondaryPhase {
+    QUEUED, REQUESTING, RECEIVING, RETRYING, READY, UNAVAILABLE, FAILED
+}
+
+data class SecondaryProgress(
+    val phase: SecondaryPhase,
+    val completed: Int = 0,
+    val total: Int = 0
+) {
+    // Expose only whole, unique lines. End is still required for publication.
+    fun advance(lines: Int): SecondaryProgress {
+        if (phase != SecondaryPhase.RECEIVING || lines !in (completed + 1)..total) return this
+        if (lines * 10L / total == completed * 10L / total) return this
+        return copy(completed = lines)
+    }
+}
+
+class SecondaryDisplaySample(val transfer: String, val requestedAt: Long) {
+    private val consumed = java.util.concurrent.atomic.AtomicBoolean()
+    fun consume() = consumed.compareAndSet(false, true)
+}
+
 data class LyricsState(
     val trackId: String = "",
     val generation: Long = 0L,
@@ -119,6 +160,8 @@ data class LyricsState(
     val windowLines: List<LyricLine> = emptyList(),
     val partialFullLines: List<LyricLine> = emptyList(),
     val fullLines: List<LyricLine> = emptyList(),
+    val secondaryDisplay: Map<String, SecondaryDisplaySample> = emptyMap(),
+    val secondaryProgress: Map<String, SecondaryProgress> = emptyMap(),
     val isFinal: Boolean = false,
     val currentLineIndex: Int = -1,
     val currentWordIndex: Int = -1,
@@ -132,6 +175,13 @@ data class LyricsState(
     val retryCount: Int = 0,
     val failureReason: String = ""
 ) {
+    // The reader highlights from the local clock. Keep the server line,
+    // generation and transfer state, while the unmodified repository still
+    // carries every word for ordering, diagnostics and other consumers.
+    internal fun forReading(): LyricsState =
+        if (currentWordIndex == -1 && currentWordSequence == -1L && currentWordPositionMs == -1L) this
+        else copy(currentWordIndex = -1, currentWordSequence = -1L, currentWordPositionMs = -1L)
+
     /**
      * The best lyrics currently available to the player UI.
      *

@@ -21,12 +21,14 @@ struct FullLyricsView: View {
     let onSeekToLine: (Int64) -> Void
     var showDiagnosticButton = true
     let onShowDiagnostic: () -> Void
+    var onRetrySecondary: (LyricSecondaryMode, UUID) -> Void = { _, _ in }
 
     @State private var followState = FullLyricsFollowState()
     @State private var scrollState = FullLyricsScrollState()
     @State private var browseGeometry = FullLyricsBrowseGeometry()
     @State private var browsePreviewIndex: Int?
-    @State private var lastAutoScrolledIndex: Int?
+    @State private var deferredFollow = false
+    @State private var pendingFollow: FullLyricsFollowTarget?
     @State private var pendingReadingAnchor: PendingReadingAnchor?
     @State private var readingRestoreFence = FullLyricsRestoreFence()
     @State private var scrollPosition = ScrollPosition(idType: Int.self)
@@ -43,6 +45,11 @@ struct FullLyricsView: View {
     }
     private var layoutKey: FullLyricsLayoutKey {
         FullLyricsLayoutKey(documentRevision: lyricsRevision, mode: displayMode, dynamicTypeSize: dynamicTypeSize)
+    }
+
+    private var followTarget: FullLyricsFollowTarget {
+        FullLyricsFollowTarget(identity: lyricsIdentity, layout: layoutKey,
+                               index: currentIndex, lineID: currentLineID)
     }
 
     var body: some View {
@@ -69,8 +76,8 @@ struct FullLyricsView: View {
     private func content(compact: Bool, lyricsHeight: CGFloat?) -> some View {
         VStack(spacing: compact ? 8 : 18) {
             header
-            displayModePicker
-            secondaryMissingHint
+            FullLyricsModeControl(preferences: preferences)
+            secondaryHint
             lyricsList.frame(height: lyricsHeight)
             controls
         }
@@ -79,85 +86,78 @@ struct FullLyricsView: View {
         .padding(.bottom, compact ? 8 : 30)
     }
 
-    private var displayModeBinding: Binding<LyricDisplayMode> {
-        Binding(
-            get: { displayMode },
-            set: { preferences.lyricDisplayMode = $0 }
-        )
-    }
-
     private var displayMode: LyricDisplayMode {
         preferences.lyricDisplayMode
     }
 
     @ViewBuilder
-    private var secondaryMissingHint: some View {
-        if let message = secondaryMissingMessage {
-            Text(message)
+    private var secondaryHint: some View {
+        if !lyrics.isEmpty {
+            let waiting = (displayMode.showsTranslation && translationState == .waitingForDocument)
+                || (displayMode.showsRomanization && romanizationState == .waitingForDocument)
+            if waiting && isConnected {
+                Text("等待完整歌词")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.82))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                if displayMode.showsTranslation {
+                    secondaryStatus(translationState, mode: .translation)
+                }
+                if displayMode.showsRomanization {
+                    secondaryStatus(romanizationState, mode: .romanization)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func secondaryStatus(_ state: LyricSecondaryLoadState, mode: LyricSecondaryMode) -> some View {
+        if state != .idle && state != .ready {
+            let title = mode == .translation ? AppLocalization.string("翻译") : AppLocalization.string("罗马音")
+            HStack(spacing: 12) {
+                Group {
+                    if !isConnected && state != .unavailable {
+                        Text("连接后获取\(title)")
+                    } else {
+                        switch state {
+                        case .loading: Text("正在获取\(title)")
+                        case .queued: Text("\(title)排队中")
+                        case .retrying: Text("正在重试\(title)")
+                        case .receiving(let completed, let total):
+                            if completed == total {
+                                Text("正在校验\(title)")
+                            } else {
+                                let count = "\(completed)/\(total)"
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text("\(title) · \(count) 行").monospacedDigit()
+                                    ProgressView(value: Double(completed), total: Double(max(1, total)))
+                                        .tint(.mint)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        case .unavailable: Text("暂无\(title)")
+                        case .failed: Text("\(title)加载失败")
+                        case .idle, .waitingForDocument, .ready: EmptyView()
+                        }
+                    }
+                }
                 .font(.caption.weight(.medium))
-                .foregroundStyle(.white.opacity(0.58))
+                .foregroundStyle(.white.opacity(0.82))
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier("fullLyrics.secondary.\(mode.rawValue)")
+                if isConnected, case .failed(_, let attempt) = state {
+                    Button { onRetrySecondary(mode, attempt) } label: {
+                        Text("重试\(title)").font(.subheadline.weight(.semibold))
+                            .frame(minWidth: 48, minHeight: 48)
+                            .contentShape(Rectangle())
+                    }
+                    .foregroundStyle(.mint)
+                    .buttonStyle(FullLyricsPressStyle())
+                    .accessibilityIdentifier("fullLyrics.retry.\(mode.rawValue)")
+                }
+            }
         }
-    }
-
-    private var secondaryMissingMessage: String? {
-        guard !lyrics.isEmpty else { return nil }
-        switch displayMode {
-        case .originalTranslation:
-            return secondaryMessage(
-                state: translationState,
-                hasContent: hasAnyTranslation,
-                title: "翻译"
-            )
-        case .originalRomanization:
-            return secondaryMessage(
-                state: romanizationState,
-                hasContent: hasAnyRomanization,
-                title: "罗马音"
-            )
-        case .originalTranslationRomanization:
-            return [
-                secondaryMessage(
-                    state: translationState,
-                    hasContent: hasAnyTranslation,
-                    title: "翻译"
-                ),
-                secondaryMessage(
-                    state: romanizationState,
-                    hasContent: hasAnyRomanization,
-                    title: "罗马音"
-                )
-            ]
-            .compactMap { $0 }
-            .joined(separator: " · ")
-            .nilIfEmpty
-        case .original:
-            return nil
-        }
-    }
-
-    private func secondaryMessage(
-        state: LyricSecondaryLoadState,
-        hasContent: Bool,
-        title: String
-    ) -> String? {
-        guard !hasContent else { return nil }
-        switch state {
-        case .idle, .loading:
-            return "正在获取\(title)…"
-        case .ready, .unavailable:
-            return "该歌曲暂无\(title)"
-        case .failed:
-            return "\(title)获取失败，可稍后切换模式重试"
-        }
-    }
-
-    private var hasAnyTranslation: Bool {
-        lyrics.contains { sanitizedSecondaryText($0.translation) != nil }
-    }
-
-    private var hasAnyRomanization: Bool {
-        lyrics.contains { sanitizedSecondaryText($0.romanization) != nil }
     }
 
     private var header: some View {
@@ -191,29 +191,6 @@ struct FullLyricsView: View {
         }
     }
 
-    private var displayModeOptions: some View {
-        Picker("歌词显示", selection: displayModeBinding) {
-            ForEach(LyricDisplayMode.allCases) { mode in
-                Text(mode.title).tag(mode)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private var displayModePicker: some View {
-        Group {
-            if dynamicTypeSize >= .xxxLarge {
-                displayModeOptions
-                    .pickerStyle(.menu)
-                    .tint(.white)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            } else {
-                displayModeOptions.pickerStyle(.segmented)
-            }
-        }
-        .accessibilityIdentifier("fullLyrics.displayMode")
-    }
-
     private var lyricsList: some View {
         Group {
             VStack(spacing: 8) {
@@ -225,8 +202,8 @@ struct FullLyricsView: View {
                             if lyrics.isEmpty {
                                 emptyLyricsView
                             } else {
-                                ForEach(Array(lyrics.enumerated()), id: \.element.id) { position, line in
-                                    lyricRow(position: position, line: line)
+                                ForEach(lyrics) { line in
+                                    lyricRow(line: line)
                                         .id(line.id)
                                 }
                             }
@@ -236,8 +213,11 @@ struct FullLyricsView: View {
                         .scrollTargetLayout()
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .coordinateSpace(name: "fullLyricsContent")
-                        .id(lyricsIdentity)
+                        // Reusing a window row in the expanded document can
+                        // publish its previous Y with the new revision.
+                        .id(FullLyricsStackKey(identity: lyricsIdentity, layout: layoutKey))
                     }
+                    .contentShape(Rectangle())
                     .scrollPosition($scrollPosition)
                     .accessibilityIdentifier("fullLyrics.list")
                     .onPreferenceChange(FullLyricsRowLayoutKey.self) { layout in
@@ -245,6 +225,7 @@ struct FullLyricsView: View {
                         browseGeometry.prepare(for: lyricsIdentity)
                         browseGeometry.updateRows(layout.frames, for: lyricsIdentity, layoutKey: layout.key,
                                                   viewportGlobalMinY: viewport.frame(in: .global).minY)
+                        centerFollowTargetIfReady()
                         restoreReadingAnchorIfReady()
                         refreshBrowsePreview()
                     }
@@ -252,6 +233,7 @@ struct FullLyricsView: View {
                         browseGeometry.prepare(for: lyricsIdentity)
                         browseGeometry.updateViewport(geometry.visibleRect, layoutKey: layoutKey,
                                                       viewportGlobalMinY: viewport.frame(in: .global).minY)
+                        centerFollowTargetIfReady()
                         restoreReadingAnchorIfReady()
                         refreshBrowsePreview()
                     }
@@ -261,10 +243,16 @@ struct FullLyricsView: View {
                             cancelPendingReadingAnchor()
                         }
                         if phase == .interacting || phase == .decelerating {
+                            deferredFollow = false
+                            pendingFollow = nil
                             followState.userDidBrowse()
                             refreshBrowsePreview()
                         }
-                        if phase == .idle { restoreReadingAnchorIfReady() }
+                        if phase == .idle {
+                            restoreReadingAnchorIfReady()
+                            if deferredFollow && !isBrowsingLyrics { scrollToCurrent() }
+                            centerFollowTargetIfReady()
+                        }
                     }
                 }
 
@@ -274,12 +262,10 @@ struct FullLyricsView: View {
                     restoreFollowMode()
                 }
             }
-            .onAppear {
-                scrollToCurrent()
-            }
-            .onChange(of: currentIndex) { _, _ in
+            .onChange(of: followTarget, initial: true) { old, new in
+                if old.identity != new.identity { resetBrowseState() }
                 guard !isBrowsingLyrics else { return }
-                scrollToCurrent()
+                scrollToCurrent(animate: new.shouldAnimate(from: old, reduceMotion: reduceMotion))
             }
             .onChange(of: layoutKey) { oldKey, newKey in
                 cancelPendingReadingAnchor()
@@ -299,10 +285,6 @@ struct FullLyricsView: View {
                 withTransaction(transaction) {
                     scrollPosition.scrollTo(id: anchor.id, anchor: .top)
                 }
-            }
-            .onChange(of: lyricsIdentity) { _, _ in
-                resetBrowseState()
-                scrollToCurrent()
             }
         }
     }
@@ -332,8 +314,8 @@ struct FullLyricsView: View {
             .frame(maxWidth: .infinity, alignment: .center)
     }
 
-    private func lyricRow(position: Int, line: LyricLine) -> some View {
-        let isCurrent = position == currentIndex
+    private func lyricRow(line: LyricLine) -> some View {
+        let isCurrent = line.id == currentLineID
         let isBrowsePreview = isBrowsingLyrics && line.id == browsePreviewIndex
         return Button {
             guard isConnected, scrollState.canSeek() else { return }
@@ -341,13 +323,11 @@ struct FullLyricsView: View {
         } label: {
             FullLyricsBrowseRow(timeMs: isBrowsePreview ? line.timeMs : nil) {
                 lyricText(
-                    index: position,
                     line: line,
                     isCurrent: isCurrent,
                     isBrowsePreview: isBrowsePreview
                 )
             }
-            .id(lyricsRevision)
             .animation(
                 reduceMotion || isBrowsingLyrics ? nil : .easeInOut(duration: 0.18),
                 value: currentLineID
@@ -395,7 +375,6 @@ struct FullLyricsView: View {
 
     @ViewBuilder
     private func lyricText(
-        index: Int,
         line: LyricLine,
         isCurrent: Bool,
         isBrowsePreview: Bool
@@ -407,7 +386,7 @@ struct FullLyricsView: View {
             ) {
                 KaraokeLyricText(
                     text: line.text,
-                    progress: lineProgress(index: index),
+                    progress: lineProgress(index: currentIndex),
                     words: line.words,
                     positionMs: positionMs,
                     isPlaying: isPlaying,
@@ -533,16 +512,38 @@ struct FullLyricsView: View {
         .accessibilityIdentifier("fullLyrics.control.\(systemImage)")
     }
 
-    private func scrollToCurrent(force: Bool = false) {
-        guard lyrics.indices.contains(currentIndex) else { return }
-        guard force || currentIndex != lastAutoScrolledIndex else { return }
-        lastAutoScrolledIndex = currentIndex
-        if reduceMotion {
-            scrollPosition.scrollTo(id: lyrics[currentIndex].id, anchor: .center)
+    private func scrollToCurrent(animate: Bool = false) {
+        // A touch may turn into a drag. Leave the viewport alone until we know.
+        deferredFollow = scrollState.phase == .tracking
+        pendingFollow = nil
+        guard !deferredFollow, let id = currentLineID else { return }
+        let target = followTarget
+        if let offset = browseGeometry.followOffset(for: target) {
+            centerFollowTarget(at: offset, animate: animate)
         } else {
-            withAnimation(.easeInOut(duration: 0.28)) {
-                scrollPosition.scrollTo(id: lyrics[currentIndex].id, anchor: .center)
+            // Materialize a lazy row first. SwiftUI may only bring its bottom
+            // edge into view. Correct that estimate once its height is known.
+            pendingFollow = target
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                scrollPosition.scrollTo(id: id, anchor: .center)
             }
+        }
+    }
+
+    private func centerFollowTargetIfReady() {
+        guard let target = pendingFollow, target == followTarget, !isBrowsingLyrics,
+              scrollState.phase == .idle, let offset = browseGeometry.followOffset(for: target) else { return }
+        pendingFollow = nil
+        centerFollowTarget(at: offset, animate: false)
+    }
+
+    private func centerFollowTarget(at offset: CGFloat, animate: Bool) {
+        var transaction = Transaction(animation: animate ? .easeInOut(duration: 0.28) : nil)
+        transaction.disablesAnimations = !animate
+        withTransaction(transaction) {
+            scrollPosition.scrollTo(y: offset)
         }
     }
 
@@ -550,14 +551,15 @@ struct FullLyricsView: View {
         cancelPendingReadingAnchor()
         followState.returnToCurrent()
         browsePreviewIndex = nil
-        scrollToCurrent(force: true)
+        scrollToCurrent()
     }
 
     private func resetBrowseState() {
         followState.trackDidChange()
         browsePreviewIndex = nil
         browseGeometry.prepare(for: lyricsIdentity)
-        lastAutoScrolledIndex = nil
+        deferredFollow = false
+        pendingFollow = nil
         cancelPendingReadingAnchor()
     }
 
@@ -596,6 +598,117 @@ struct FullLyricsView: View {
             browsePreviewIndex = index
         }
     }
+}
+
+// Localized titles can have very different intrinsic widths. Give the
+// longest title its full width, or use the menu when the strip cannot fit.
+private struct FullLyricsModeControl: View {
+    @ObservedObject var preferences: PreferencesStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        if dynamicTypeSize >= .xxxLarge {
+            menu
+        } else {
+            ViewThatFits(in: .horizontal) {
+                FullLyricsModeLayout {
+                    ForEach(LyricDisplayMode.allCases) { mode in
+                        choice(mode)
+                    }
+                }
+                .padding(3)
+                .background(.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 14))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("歌词显示")
+                .accessibilityIdentifier("fullLyrics.displayMode")
+                menu
+            }
+        }
+    }
+
+    private func choice(_ mode: LyricDisplayMode) -> some View {
+        let selected = preferences.lyricDisplayMode == mode
+        return Button {
+            if !selected { preferences.lyricDisplayMode = mode }
+        } label: {
+            Text(mode.title)
+                .font(.subheadline.weight(.medium))
+                .fixedSize()
+                .padding(.horizontal, 5)
+                .frame(minWidth: 46, minHeight: 46)
+                .frame(maxWidth: .infinity)
+                .foregroundStyle(.white)
+                .background(.white.opacity(selected ? 0.22 : 0), in: RoundedRectangle(cornerRadius: 11))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("fullLyrics.mode.\(mode.rawValue)")
+    }
+
+    private var menu: some View {
+        Menu {
+            Picker("歌词显示", selection: $preferences.lyricDisplayMode) {
+                ForEach(LyricDisplayMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack {
+                Text(preferences.lyricDisplayMode.title)
+                    .fixedSize(horizontal: false, vertical: true)
+                Image(systemName: "chevron.up.chevron.down")
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel("歌词显示")
+        .accessibilityValue(preferences.lyricDisplayMode.title)
+        .accessibilityIdentifier("fullLyrics.displayMode")
+    }
+}
+
+// A flexible HStack can give each fixed-size title an equal slot that is
+// narrower than the label. Reserve each button's ideal width before sharing
+// spare space, so text never extends outside its highlight and tap region.
+private struct FullLyricsModeLayout: Layout {
+    private let gap: CGFloat = 2
+
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    private func minimumWidth(_ sizes: [CGSize]) -> CGFloat {
+        sizes.reduce(0) { $0 + $1.width } + CGFloat(max(0, sizes.count - 1)) * gap
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        let width = proposal.width ?? 0
+        return CGSize(
+            width: max(minimumWidth(cache), width.isFinite ? width : 0),
+            height: cache.map(\.height).max() ?? 0
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        guard !cache.isEmpty else { return }
+        let extra = max(0, bounds.width - minimumWidth(cache)) / CGFloat(cache.count)
+        var x = bounds.minX
+        for (button, size) in zip(subviews, cache) {
+            let width = size.width + extra
+            button.place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading,
+                         proposal: ProposedViewSize(width: width, height: bounds.height))
+            x += width + gap
+        }
+    }
+}
+
+private struct FullLyricsStackKey: Hashable {
+    let identity: String
+    let layout: FullLyricsLayoutKey
 }
 
 private struct FullLyricsRowLayout: Equatable {
@@ -704,6 +817,7 @@ struct FullLyricsBrowseFooter: View {
         }
         .frame(maxWidth: .infinity)
         .frame(height: reservedHeight)
+        .zIndex(1)
     }
 
     private var returnButton: some View {
@@ -715,6 +829,7 @@ struct FullLyricsBrowseFooter: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .frame(minHeight: 44)
+                .contentShape(Rectangle())
                 .background(.white.opacity(0.12), in: Capsule())
                 .overlay {
                     Capsule().stroke(.white.opacity(0.10), lineWidth: 1)
@@ -722,12 +837,6 @@ struct FullLyricsBrowseFooter: View {
         }
         .buttonStyle(FullLyricsPressStyle())
         .accessibilityIdentifier("fullLyrics.returnToCurrent")
-    }
-}
-
-private extension String {
-    var nilIfEmpty: String? {
-        isEmpty ? nil : self
     }
 }
 

@@ -35,6 +35,7 @@ class PlaybackStateReader(
     private val onLyricsReady: (LyricsReadyGateSnapshot) -> Unit = {},
     private val executionHub: PlayerAgentExecutionHub? = null,
     private val enableTrackIdentityFastLane: Boolean = false,
+    private val reuseQueueCandidates: Boolean = false,
     private val onTrackIdentityReady: (JSONObject) -> Unit = {}
 ) {
 
@@ -69,14 +70,57 @@ class PlaybackStateReader(
     private var lastReactiveTraceKey: String = ""
     private val transitionStats = mutableMapOf<String, TransitionStat>()
     private val predictionSourceResolver = PredictionSourceResolver()
+    @Volatile private var queueHints: QueueHints? = null
+
+    private val queueObservation = QueueObservation()
+    private var observedController: MediaController? = null
+    private var queueCallback: MediaController.Callback? = null
+    @Volatile private var readerClosed = false
+
+    @Synchronized private fun observeController(next: MediaController?) {
+        if (next != null && (readerClosed || observedController?.sessionToken == next.sessionToken)) return
+        queueCallback?.let { runCatching { observedController?.unregisterCallback(it) } }
+        queueCallback = null
+        observedController = null
+        queueObservation.invalidate()
+        queueHints = null
+        if (next == null) return
+        val callback = object : MediaController.Callback() {
+            override fun onQueueChanged(queue: MutableList<android.media.session.MediaSession.QueueItem>?) {
+                synchronized(this@PlaybackStateReader) {
+                    if (queueCallback === this) {
+                        queueObservation.invalidate()
+                        queueHints = null
+                    }
+                }
+            }
+        }
+        runCatching {
+            next.registerCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+            observedController = next
+            queueCallback = callback
+        }
+    }
+
+    private data class QueueHints(
+        val generation: Long,
+        val observedAt: Long,
+        val next: PredictionCandidate?,
+        val previous: PredictionCandidate?
+    )
 
     fun close() {
+        readerClosed = true
+        observeController(null)
         if (lyricManagerHolder.isInitialized()) {
             lyricManagerHolder.value.close()
         }
+        queueHints = null
         transitionStats.clear()
     }
 
+    // Explicit diagnostics and lyric fallbacks may still read outside the shared polling lane.
+    @Synchronized
     fun readPlaybackState(): JSONObject {
         val startedAtMs = SystemClock.elapsedRealtime()
         val pendingHandoff = TrackHandoffTraceCoordinator.pendingContext(startedAtMs)
@@ -464,7 +508,8 @@ class PlaybackStateReader(
                 )
             }
         }
-        observeQueueCandidates(selected, currentTrack)
+        observeQueueCandidates(selected, currentTrack, runtimeTrack.currentTrackGeneration,
+            metadata, playbackState?.activeQueueItemId ?: -1L)
         val readyAtMs = SystemClock.elapsedRealtime()
         val handoffTrace = TrackHandoffTraceCoordinator.contextFor(runtimeTrack.trackId)
         if (mediaDecision.trackChanged && !fastIdentityPublished) {
@@ -518,51 +563,25 @@ class PlaybackStateReader(
     }
 
     private fun notifyManualTrackHint(direction: PredictionDirection, seq: String?) {
-        val mode = if (direction == PredictionDirection.NEXT) {
-            PredictiveCandidateMode.MANUAL_NEXT
+        val source = if (direction == PredictionDirection.NEXT) {
+            PredictionSource.MANUAL_NEXT_WITH_QUEUE
         } else {
-            PredictiveCandidateMode.MANUAL_PREVIOUS
+            PredictionSource.MANUAL_PREVIOUS_WITH_QUEUE
         }
         logger(
             "[PredictionSource] manual direction=${direction.name} " +
                 "seqPresent=${!seq.isNullOrBlank()}"
         )
-        val selected = selectedControllerForPrediction()
-        if (selected == null) {
-            logCandidateUnavailable(
-                source = mode.source.wireName,
-                reason = "no_active_session",
-                detail = "direction=${direction.name}"
-            )
-            return
-        }
-        val metadata = selected.metadata
-        val current = predictiveTrack(
-            trackId = buildTrackId(
-                metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty(),
-                metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty(),
-                metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
-            ),
-            title = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty(),
-            artist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty(),
-            album = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty(),
-            durationMs = metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L,
-            mediaId = metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty()
-        )
-        val candidate = predictiveCandidate(selected, current, mode)
-        if (candidate == null) {
-            logger(
-                "[PredictionSource] rejected source=${mode.source.wireName} " +
-                    "reason=no_safe_queue_candidate direction=${direction.name}"
-            )
-            return
-        }
-        logger(
-            "[PredictionSource] selected candidateId=${candidate.candidateKey} " +
-                "identityDigest=${candidate.track.identityDigest} " +
-                "source=${candidate.source.wireName} confidence=${candidate.confidence.name}"
-        )
-        lyricManager.preloadPredictiveMedia(candidate)
+        // Never query the player or walk its queue on the control thread.
+        val hints = queueHints ?: return
+        if (hints.generation != CurrentTrackRuntimeCache.currentGeneration() ||
+            SystemClock.elapsedRealtime() - hints.observedAt !in 0L..MANUAL_HINT_MAX_AGE_MS
+        ) return
+        val candidate = when (direction) {
+            PredictionDirection.NEXT -> hints.next
+            PredictionDirection.PREVIOUS -> hints.previous
+        } ?: return
+        lyricManager.preloadPredictiveMedia(candidate.copy(source = source))
     }
 
     fun lyricLinesSnapshot(): List<LyricManager.LyricLine> {
@@ -700,6 +719,7 @@ class PlaybackStateReader(
     }
 
     private fun emptyResponse(reason: String): JSONObject {
+        observeController(null)
         logger("[PlaybackState] returning empty response: $reason")
         return JSONObject()
             .put("type", "playbackState")
@@ -738,57 +758,6 @@ class PlaybackStateReader(
         album: String
     ): String {
         return "${title.trim()}|${artist.trim()}|${album.trim()}"
-    }
-
-    private fun predictiveCandidate(
-        controller: MediaController,
-        current: PredictiveMediaTrack,
-        mode: PredictiveCandidateMode
-    ): PredictionCandidate? {
-        val queueCandidate = queuePredictiveCandidate(controller, current, mode)
-        if (queueCandidate != null) {
-            return queueCandidate
-        }
-        if (mode == PredictiveCandidateMode.AUTO) {
-            return historyPredictiveCandidate(current)
-        }
-        return null
-    }
-
-    private fun queuePredictiveCandidate(
-        controller: MediaController,
-        current: PredictiveMediaTrack,
-        mode: PredictiveCandidateMode
-    ): PredictionCandidate? {
-        logMediaSessionQueueDiagnostics(controller, current, mode)
-        val queue = controller.queue
-        if (queue == null) {
-            logCandidateUnavailable(mode.source.wireName, "queue_null")
-            return null
-        }
-        if (queue.isEmpty()) {
-            logCandidateUnavailable(mode.source.wireName, "queue_empty")
-            return null
-        }
-        val snapshot = PredictionQueueSnapshot(
-            activeQueueItemId = controller.playbackState?.activeQueueItemId ?: -1L,
-            items = queue.map { item ->
-                PredictionQueueItem(
-                    queueItemId = item.queueId,
-                    mediaId = item.description.mediaId.orEmpty(),
-                    track = trackFromDescription(item.description)
-                )
-            }
-        )
-        return predictionSourceResolver.resolve(
-            snapshot = snapshot,
-            current = current,
-            direction = mode.direction,
-            source = mode.source
-        ) ?: run {
-            logCandidateUnavailable(mode.source.wireName, "no_directional_queue_item")
-            null
-        }
     }
 
     private fun historyPredictiveCandidate(current: PredictiveMediaTrack): PredictionCandidate? {
@@ -847,30 +816,54 @@ class PlaybackStateReader(
 
     private fun observeQueueCandidates(
         controller: MediaController,
-        current: PredictiveMediaTrack
+        current: PredictiveMediaTrack,
+        generation: Long,
+        metadata: MediaMetadata?,
+        activeQueueId: Long
     ) {
-        val next = predictiveCandidate(controller, current, PredictiveCandidateMode.AUTO)
-        if (next != null) {
-            lyricManager.preloadPredictiveMedia(next)
+        val observedAt = SystemClock.elapsedRealtime()
+        if (reuseQueueCandidates) observeController(controller)
+        val key = QueueObservation.Key(controller.sessionToken, current, generation, activeQueueId)
+        val revision = queueObservation.revision
+        if (reuseQueueCandidates && queueObservation.reusable(key, observedAt)) return
+        val queue = controller.queue
+        val elapsed = SystemClock.elapsedRealtime() - observedAt
+        val snapshot = if (queue.isNullOrEmpty()) {
+            logCandidateUnavailable(PredictionSource.MEDIA_SESSION_QUEUE.wireName,
+                if (queue == null) "queue_null" else "queue_empty")
+            null
+        } else {
+            predictionSourceResolver.neighbors(queue, activeQueueId, current, { it.queueId }) { item ->
+                PredictionQueueItem(item.queueId, item.description.mediaId.orEmpty(),
+                    trackFromDescription(item.description))
+            }
         }
-        val previous = queuePredictiveCandidate(
-            controller,
-            current,
-            PredictiveCandidateMode.AUTO_PREVIOUS
-        )
-        if (previous != null) {
-            lyricManager.preloadPredictiveMedia(previous)
+        fun resolve(direction: PredictionDirection) = snapshot?.let {
+            predictionSourceResolver.resolve(it, current, direction, PredictionSource.MEDIA_SESSION_QUEUE)
         }
+        val next = resolve(PredictionDirection.NEXT)
+        val previous = resolve(PredictionDirection.PREVIOUS)
+        synchronized(this) {
+            if (readerClosed || revision != queueObservation.revision) return
+            queueObservation.record(key, observedAt, elapsed, !queue.isNullOrEmpty(),
+                next != null || previous != null)
+            queueHints = if (next == null && previous == null) null
+                else QueueHints(generation, observedAt, next, previous)
+        }
+        queueObservation.diagnose(LogConfig.DEBUG_VERBOSE_LOG, key, observedAt) {
+            logMediaSessionQueueDiagnostics(queue, current, metadata, activeQueueId)
+            logger("[PredictionSource] ${queueObservation.summary()}")
+        }
+        (next ?: historyPredictiveCandidate(current))?.let { lyricManager.preloadPredictiveMedia(it) }
+        previous?.let { lyricManager.preloadPredictiveMedia(it) }
     }
 
     private fun logMediaSessionQueueDiagnostics(
-        controller: MediaController,
+        queue: List<android.media.session.MediaSession.QueueItem>?,
         current: PredictiveMediaTrack,
-        mode: PredictiveCandidateMode
+        metadata: MediaMetadata?,
+        activeQueueId: Long
     ) {
-        val metadata = controller.metadata
-        val queue = controller.queue
-        val activeQueueId = controller.playbackState?.activeQueueItemId ?: -1L
         val metadataTitle = metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).orEmpty()
         val metadataArtist = metadata?.getString(MediaMetadata.METADATA_KEY_ARTIST).orEmpty()
         val metadataAlbum = metadata?.getString(MediaMetadata.METADATA_KEY_ALBUM).orEmpty()
@@ -883,7 +876,7 @@ class PlaybackStateReader(
                 !item.description.subtitle.isNullOrBlank()
         } ?: 0
         logger(
-            "[PredictionSource] queue diagnostic source=${mode.source.wireName} " +
+            "[PredictionSource] queue diagnostic source=${PredictionSource.MEDIA_SESSION_QUEUE.wireName} " +
                 "hasQueue=${queue != null} queueSize=${queue?.size ?: -1} " +
                 "activeQueueId=$activeQueueId currentQueueId=$currentQueueId " +
                 "currentIdentityDigest=${current.identityDigest} " +
@@ -912,21 +905,6 @@ class PlaybackStateReader(
             "[PredictionSource] source=$source unavailable reason=$reason" +
                 if (detail.isNotBlank()) " $detail" else ""
         )
-    }
-
-    private fun selectedControllerForPrediction(): MediaController? {
-        val manager = mediaSessionManager ?: return null
-        val listenerComponent = ComponentName(
-            appContext,
-            PlayerNotificationListenerService::class.java
-        )
-        val controllers = try {
-            manager.getActiveSessions(listenerComponent)
-        } catch (exception: Exception) {
-            logger("[PredictionSource] source=manual_queue unavailable reason=getActiveSessions_failed")
-            return null
-        }
-        return selectQqMusicController(controllers)
     }
 
     private fun selectQqMusicController(
@@ -1046,26 +1024,11 @@ class PlaybackStateReader(
     }
 
     private companion object {
+        private const val MANUAL_HINT_MAX_AGE_MS = 2_000L
         private const val SLOW_PLAYBACK_READ_MS = 200L
         private const val TRACK_ID_HASH_BYTES = 12
         private const val HISTORY_TRANSITION_MIN_COUNT = 2
         private const val QQ_MUSIC_PACKAGE = "com.tencent.qqmusic"
-    }
-
-    private enum class PredictiveCandidateMode(
-        val source: PredictionSource,
-        val direction: PredictionDirection
-    ) {
-        AUTO(PredictionSource.MEDIA_SESSION_QUEUE, PredictionDirection.NEXT),
-        AUTO_PREVIOUS(PredictionSource.MEDIA_SESSION_QUEUE, PredictionDirection.PREVIOUS),
-        MANUAL_NEXT(
-            PredictionSource.MANUAL_NEXT_WITH_QUEUE,
-            PredictionDirection.NEXT
-        ),
-        MANUAL_PREVIOUS(
-            PredictionSource.MANUAL_PREVIOUS_WITH_QUEUE,
-            PredictionDirection.PREVIOUS
-        )
     }
 
     private data class TransitionStat(

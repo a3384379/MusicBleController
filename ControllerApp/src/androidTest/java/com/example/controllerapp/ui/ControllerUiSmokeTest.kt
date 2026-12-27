@@ -42,27 +42,31 @@ class ControllerUiSmokeTest {
 
     @Test
     fun playerAndFullLyricsNavigationRender() {
-        setControllerContent()
+        val model = setControllerContent()
 
         compose.onNodeWithText("QQ 音乐").assertIsDisplayed()
         compose.onNodeWithTag("compact_lyrics").assertIsDisplayed().performClick()
         compose.onNodeWithText("歌词").assertIsDisplayed()
         compose.onNodeWithText("跟随中").assertIsDisplayed()
+        compose.waitUntil(5_000) { model.positionConsumers == 1 }
     }
 
     @Test
     fun historySettingsAndHealthRoutesRenderFromDailyMenu() {
-        setControllerContent()
+        val model = setControllerContent()
+        compose.waitUntil(5_000) { model.positionConsumers == 1 }
 
         compose.onNodeWithContentDescription("打开菜单").performClick()
         compose.onNodeWithText("播放历史").performClick()
         compose.onNodeWithText("播放历史").assertIsDisplayed()
         compose.onNodeWithText("最近播放").assertIsDisplayed()
+        compose.waitUntil(5_000) { model.positionConsumers == 0 }
         compose.onNodeWithContentDescription("返回").performClick()
 
         compose.onNodeWithContentDescription("打开菜单").performClick()
         compose.onNodeWithText("设置").performClick()
         compose.onNodeWithText("性能模式").assertIsDisplayed()
+        compose.waitUntil(5_000) { model.positionConsumers == 0 }
         compose.onNodeWithText("本地封面增强").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("调试").performScrollTo().performClick()
         compose.onNodeWithContentDescription("返回").performClick()
@@ -110,6 +114,8 @@ class ControllerUiSmokeTest {
                 commands += JSONObject(String(bytes, Charsets.UTF_8))
                 true
             }
+            // A sender alone cannot receive notifications. Exercise the real link generation fence.
+            repository.onTransportReady("Sony", "00:11:22:33:44:55", 517)
             setControllerContent()
             historyPhase("navigate to history")
             compose.onNodeWithContentDescription("打开菜单").performClick()
@@ -168,6 +174,7 @@ class ControllerUiSmokeTest {
             saveHistoryScreenshot(application, "history-ui-recent.png")
         } finally {
             historyPhase("clear history in teardown")
+            repository.updateConnectionPhase(com.example.controllerapp.model.ConnectionPhase.DISCONNECTED)
             repository.attachTransport(null)
             repository.clearLocalHistory()
             waitForHistory("teardown cleared application database") {
@@ -175,6 +182,10 @@ class ControllerUiSmokeTest {
                     repository.history.value.stats.isEmpty()
             }
             runBlocking { assertNull(dao.latestSessionId()) }
+            // Finish the clear-to-empty layout before disposing the Activity.
+            compose.onNodeWithTag("history_empty").assertIsDisplayed()
+            compose.onNodeWithTag("history_session_1020").assertDoesNotExist()
+            compose.waitForIdle()
             historyRepository = null
             historyCommands = null
         }
@@ -274,7 +285,7 @@ class ControllerUiSmokeTest {
         completed = false, skipped = false, countedPlay = true
     )
 
-    private fun setControllerContent() {
+    private fun setControllerContent(): ControllerViewModel {
         val application =
             ApplicationProvider.getApplicationContext<ControllerApplication>()
         val viewModel = ControllerViewModel(application)
@@ -283,5 +294,6 @@ class ControllerUiSmokeTest {
                 ControllerApp(viewModel)
             }
         }
+        return viewModel
     }
 }

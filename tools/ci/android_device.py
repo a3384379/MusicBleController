@@ -14,10 +14,27 @@ ROOT = Path(__file__).resolve().parents[2]
 PERMISSION = "com.example.playeragent.service.BleServicePermissionTest"
 GROUPS = {
     "controller-history": ("ControllerApp", ["com.example.controllerapp.ControllerHistoryRegressionTest", "com.example.controllerapp.ControllerRepositoryProtocolTest", "com.example.controllerapp.ControllerLogStoreDeviceTest"]),
-    "controller-ui": ("ControllerApp", ["com.example.controllerapp.ui.ControllerUiSmokeTest", "com.example.controllerapp.ui.FullLyricsInteractionTest", "com.example.controllerapp.ui.HistoryActivityRecreationTest"]),
-    "sony-room": ("PlayerAgentApp", ["com.example.playeragent.history.PlaybackStatsRoomTest"]),
+    "controller-ui": ("ControllerApp", ["com.example.controllerapp.ui.ControllerUiSmokeTest", "com.example.controllerapp.ui.FullLyricsInteractionTest", "com.example.controllerapp.ui.HistoryActivityRecreationTest",
+        "com.example.controllerapp.protocol.LyricTimelineBenchmark",
+        "com.example.controllerapp.service.ControllerNotificationTest"]),
+    "sony-room": ("PlayerAgentApp", ["com.example.playeragent.history.PlaybackStatsRoomTest",
+        "com.example.playeragent.ui.PlayerLogViewTest",
+        "com.example.playeragent.ble.TransferIntegrationTest", "com.example.playeragent.ble.HistoryQueueTest",
+        "com.example.playeragent.ble.SecondaryQueueBenchmark", "com.example.playeragent.ble.HistoryPacketizerTest",
+        "com.example.playeragent.ble.SecondaryPacketizerTest", "com.example.playeragent.media.MaintenanceResumeTest"]),
     "sony-denied": ("PlayerAgentApp", [PERMISSION + "#deniedDebugActionsDoNotColdStartAServiceAndStopRemainsAvailable", PERMISSION + "#deniedDirectForegroundStartStopsBeyondTheSystemDeadlineWithoutRestart"]),
     "sony-granted": ("PlayerAgentApp", [PERMISSION + "#grantedBlePermissionsAllowColdRecoveryWithoutNotificationPermission"]),
+}
+
+
+PAIRED_RUNS = {
+    "sony-room": (
+        ("ble.SecondaryPacketizerTest#comparePreparation", "round4.jsonl"),
+        ("ble.SecondaryPacketizerTest#compareCurrentAndPreviousPreparation", "secondary-prepare.jsonl"),
+    ),
+    "controller-ui": (
+        ("protocol.LyricTimelineBenchmark#compareLookupAndHighlightIncludingPreparation", "lyric-render.jsonl"),
+    ),
 }
 
 
@@ -53,6 +70,10 @@ def collect():
                 raise ValueError(f"unknown or empty selector: {selector}")
             expected.update((name, item) for item in selected)
             assigned.update((module, name, item) for item in selected)
+        for selector, _ in PAIRED_RUNS.get(group, ()):
+            name, method = selector.split("#")
+            if not any(cls.endswith("." + name) and case == method for cls, case in expected):
+                raise ValueError(f"paired benchmark outside {group}: {selector}")
         by_group[group] = expected
     inventory = {(module, name, item) for (module, name), methods in found.items() for item in methods}
     if set(assigned) != inventory or any(count != 1 for count in assigned.values()):
@@ -69,6 +90,18 @@ def run(args, log, check=True, env=None):
     if check and result.returncode:
         raise RuntimeError(f"command failed ({result.returncode}); see {log}")
     return result.returncode
+
+
+def collect_pairs(adb, package, group, out):
+    for method, filename in PAIRED_RUNS.get(group, ()):
+        log = out / (filename + ".log")
+        run([*adb, "shell", "am", "instrument", "-w", "-e", "class",
+             package + "." + method, package + ".test/androidx.test.runner.AndroidJUnitRunner"], log)
+        # am instrument may report process success even for an assertion failure.
+        if not re.search(r"^OK \(1 test\)\s*$", log.read_text(errors="replace"), re.M):
+            raise RuntimeError(f"benchmark failed or no test selected: {method}")
+        raw = subprocess.check_output([*adb, "exec-out", "run-as", package, "cat", "files/" + filename])
+        (out / filename).write_bytes(raw)
 
 
 def select_device(adb, requested):
@@ -105,9 +138,53 @@ def verify_xml(directory, expected):
         raise ValueError(f"missing={expected - set(actual)}, unexpected={set(actual) - expected}, duplicates={[x for x, n in actual.items() if n != 1]}")
 
 
+def benchmark(adb, serial, out, gradle, env, sample=False):
+    """Use only a disposable emulator without an existing player installation."""
+    package = "com.example.playeragent"
+    target = [adb, "-s", serial]
+    if not serial.startswith("emulator-") or subprocess.check_output(
+            target + ["shell", "getprop", "ro.kernel.qemu"], text=True).strip() != "1":
+        raise RuntimeError("MTU benchmark requires a dedicated AVD")
+    installed = subprocess.check_output(target + ["shell", "pm", "list", "packages"], text=True)
+    if not installed.strip() or any("package:" + name in installed.splitlines()
+                                    for name in (package, package + ".test")):
+        raise RuntimeError("MTU benchmark needs a clean emulator")
+    log = out / "commands.log"
+    base = ROOT / "PlayerAgentApp/build/outputs/apk"
+    run(["bash", gradle, "--no-daemon", ":PlayerAgentApp:assembleDebug",
+         ":PlayerAgentApp:assembleDebugAndroidTest"], log, env=env)
+    raw = out / "mtu185.jsonl"
+    mode = "sample" if sample else "full"
+    build = env.get("GITHUB_SHA", "local")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", build):
+        raise ValueError("invalid build identifier")
+    try:
+        run(target + ["install", "-g", base / "debug/PlayerAgentApp-debug.apk"], log)
+        run(target + ["install", "-t", base / "androidTest/debug/PlayerAgentApp-debug-androidTest.apk"], log)
+        result = run(target + ["shell", "am", "instrument", "-w", "-e", "class",
+                     package + ".ble.SecondaryQueueBenchmark", "-e", "mtu185", mode,
+                     "-e", "buildId", build, package + ".test/androidx.test.runner.AndroidJUnitRunner"],
+                     log, check=False)
+    finally:
+        try:
+            with raw.open("wb") as output, log.open("ab") as diagnostics:
+                pull = subprocess.run(target + ["exec-out", "run-as", package, "cat", "files/mtu185.jsonl"],
+                                      stdout=output, stderr=diagnostics)
+            with (out / "summary.json").open("wb") as summary:
+                report = subprocess.run([sys.executable, ROOT / "tools/perf/mtu185/report.py", raw,
+                                         "--xml", out / "benchmark.xml"] + (["--sample"] if sample else []),
+                                        stdout=summary)
+        finally:
+            for name in (package + ".test", package):
+                run(target + ["uninstall", name], log, check=False)
+    if (result or pull.returncode or report.returncode or
+            not re.search(r"^OK \(1 test\)", log.read_text(errors="replace"), re.M)):
+        raise RuntimeError(f"MTU benchmark failed; see {out}")
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("group", choices=[*GROUPS, "collect"])
+    parser.add_argument("group", choices=[*GROUPS, "collect", "mtu185", "mtu185-sample"])
     parser.add_argument("--artifacts", type=Path, default=Path("ci-artifacts/android"))
     parser.add_argument("--serial", help="explicit adb serial; overrides ANDROID_SERIAL")
     args = parser.parse_args()
@@ -116,7 +193,7 @@ def main():
         print(f"{name}: {len(tests)} tests")
     if args.group == "collect":
         return
-    module, selectors = GROUPS[args.group]
+    module, selectors = GROUPS.get(args.group, ("PlayerAgentApp", []))
     adb = os.environ.get("ADB", "adb")
     serial = select_device(adb, args.serial or os.environ.get("ANDROID_SERIAL"))
     targeted_adb = [adb, "-s", serial]
@@ -136,6 +213,8 @@ def main():
     log = out / "commands.log"
     package = "com.example.playeragent" if module == "PlayerAgentApp" else "com.example.controllerapp"
     gradle = os.environ.get("GRADLE", str(ROOT / "gradlew"))
+    if args.group.startswith("mtu185"):
+        return benchmark(adb, serial, out, gradle, gradle_env, args.group.endswith("-sample"))
     result_dir = ROOT / module / "build/outputs/androidTest-results/connected"
     report_dir = ROOT / module / "build/reports/androidTests/connected"
     try:
@@ -143,6 +222,9 @@ def main():
             if stale.exists():
                 shutil.rmtree(stale)
         run(["bash", gradle, "--no-daemon", f":{module}:installDebug", f":{module}:installDebugAndroidTest"], log, env=gradle_env)
+        if os.environ.get("GITHUB_EVENT_NAME") in {"schedule", "workflow_dispatch"}:
+            # Collect before connectedDebugAndroidTest uninstalls the instrumented package.
+            collect_pairs(targeted_adb, package, args.group, out)
         if args.group.startswith("sony-") and args.group != "sony-room":
             for permission in ("BLUETOOTH_CONNECT", "BLUETOOTH_ADVERTISE", "BLUETOOTH_SCAN", "POST_NOTIFICATIONS"):
                 action = "grant" if args.group == "sony-granted" and permission != "POST_NOTIFICATIONS" else "revoke"

@@ -132,7 +132,7 @@ object QrcMaintenanceCoordinator {
     fun currentToken(): MaintenanceToken? = current.get()
 
     fun addFinishListener(listener: (MaintenanceToken) -> Unit) {
-        finishListeners += listener
+        finishListeners.addIfAbsent(listener)
     }
 
     fun removeFinishListener(listener: (MaintenanceToken) -> Unit) {

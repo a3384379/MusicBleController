@@ -150,6 +150,158 @@ struct BLEVolumeViewState: Equatable {
     var isSeeking = false
 }
 
+/// Volume uses the existing single-flight command queue. Only an actual
+/// write and a matching Sony report can suppress the final slider command.
+struct VolumeInteraction {
+    struct Request: Equatable {
+        let value: Int
+        let final: Bool
+        let createdMs: Int64
+    }
+    enum Dispatch: Equatable {
+        case none
+        case wait(Int64)
+        case send(Request)
+    }
+
+    private static let throttleMs: Int64 = 120
+    private static let requestLifetimeMs: Int64 = 1_000
+    static let releaseHoldMs: Int64 = 650
+
+    private(set) var view = BLEVolumeViewState()
+    private(set) var pending: Request?
+    private(set) var inFlight: UInt64?
+    private(set) var holdUntilMs: Int64?
+    private var remote = 0
+    private var changed = false
+    private var lastStartMs: Int64?
+    private var written: Int?
+    private var writeSucceeded = false
+    private var echoed = false
+
+    private func confirmed(_ value: Int) -> Bool {
+        writeSucceeded && echoed && written == value
+    }
+
+    mutating func receive(current: Int, maximum: Int, nowMs: Int64) {
+        let limit = max(0, maximum)
+        remote = min(max(0, current), limit)
+        if limit != view.maximum {
+            // New output route or range. Cancel a drag in the old scale,
+            // keeping any transport write in flight until its own callback.
+            view = BLEVolumeViewState(current: remote, maximum: limit, seekValue: remote)
+            changed = false
+            pending = nil
+            holdUntilMs = nil
+            written = nil
+            return
+        }
+        echoed = written == remote
+        guard !view.isSeeking else { return }
+        if let deadline = holdUntilMs, nowMs < deadline, remote != view.seekValue {
+            return // remember the newest report but don't snap back mid-release
+        }
+        if let request = pending, request.final, confirmed(request.value) { pending = nil }
+        holdUntilMs = nil
+        view.current = remote
+        view.seekValue = remote
+    }
+
+    mutating func begin() {
+        guard view.maximum > 0, !view.isSeeking else { return }
+        view.seekValue = view.current
+        view.isSeeking = true
+        changed = false
+    }
+
+    @discardableResult
+    mutating func drag(_ value: Double, nowMs: Int64) -> Bool {
+        guard value.isFinite, view.maximum > 0 else { return false }
+        begin()
+        let rounded = max(0, value.rounded())
+        let target = rounded >= Double(view.maximum) ? view.maximum : Int(rounded)
+        guard target != view.seekValue else { return false }
+        changed = true
+        holdUntilMs = nil
+        view.seekValue = target
+        pending = Request(value: target, final: false, createdMs: nowMs)
+        return true
+    }
+
+    mutating func cancel() {
+        guard view.isSeeking else { return }
+        view.isSeeking = false
+        if changed {
+            // Drop only the unsent preview. An accepted write must finish
+            // normally and a later Sony report remains authoritative.
+            pending = nil
+            changed = false
+        }
+        if holdUntilMs == nil {
+            view.current = remote
+            view.seekValue = remote
+        }
+    }
+
+    mutating func finish(nowMs: Int64) {
+        guard view.isSeeking else { return }
+        view.isSeeking = false
+        guard changed else {
+            if holdUntilMs == nil {
+                view.current = remote
+                view.seekValue = remote
+            }
+            return
+        }
+        changed = false
+        view.current = view.seekValue
+        pending = nil
+        if confirmed(view.seekValue) { return }
+        holdUntilMs = nowMs + Self.releaseHoldMs
+        pending = Request(value: view.seekValue, final: true, createdMs: nowMs)
+    }
+
+    mutating func expireHold(nowMs: Int64) {
+        guard let until = holdUntilMs, nowMs >= until else { return }
+        holdUntilMs = nil
+        guard !view.isSeeking else { return }
+        view.current = remote
+        view.seekValue = remote
+    }
+
+    mutating func next(nowMs: Int64, busy: Bool) -> Dispatch {
+        guard let request = pending else { return .none }
+        guard nowMs - request.createdMs <= Self.requestLifetimeMs,
+              !request.final || !confirmed(request.value) else {
+            pending = nil
+            return .none
+        }
+        guard !busy, inFlight == nil else { return .none }
+        // If that exact preview has just succeeded, allow its corresponding
+        // report to arrive. A failed write or a new final target never waits.
+        if let start = lastStartMs, !request.final || (written == request.value && writeSucceeded) {
+            let remaining = Self.throttleMs - (nowMs - start)
+            if remaining > 0 { return .wait(remaining) }
+        }
+        pending = nil
+        return .send(request)
+    }
+
+    mutating func started(seq: UInt64, value: Int, nowMs: Int64) {
+        inFlight = seq
+        written = value
+        lastStartMs = nowMs
+        writeSucceeded = false
+        echoed = false
+    }
+
+    mutating func completed(seq: UInt64, success: Bool) {
+        guard inFlight == seq else { return }
+        inFlight = nil
+        writeSucceeded = success
+    }
+}
+
 struct BLELiveLyricState: Equatable {
     var text = ""
     var currentWordLineIndex = -1
@@ -204,6 +356,7 @@ final class LyricsStore {
     private(set) var live = BLELiveLyricState()
     private(set) var document = BLEFullLyricsViewState()
     private(set) var documentRevision: UInt64 = 0
+    private(set) var layoutRevision: UInt64 = 0
     private(set) var floatingPlaybackControlState: LyricsPlaybackControlState = .idle
 
     func updateFloatingPlaybackControlState(_ value: LyricsPlaybackControlState) {
@@ -215,10 +368,15 @@ final class LyricsStore {
     }
 
     func updateDocument(_ value: BLEFullLyricsViewState) {
-        if document != value {
-            document = value
-            documentRevision &+= 1
+        guard document != value else { return }
+        // Progress, queueing and retry updates do not change line geometry.
+        // Preserve the reader's anchor and cached heights across these ticks.
+        if document.trackId != value.trackId || document.isCurrent != value.isCurrent ||
+            document.lines != value.lines {
+            layoutRevision &+= 1
         }
+        document = value
+        documentRevision &+= 1
     }
 }
 

@@ -7,6 +7,16 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RealtimeTraceTest {
+    @Test fun responseSeparatesMonitorWaitAndSynchronousGattCost() {
+        val buffer = RealtimeTraceBuffer(capacity = 2) { 99L }
+        val line = buffer.append(stage = "commandWriteResponse", commandSeq = 7L,
+            monitorWaitUs = 351L, gattCallUs = 97L).logLine()
+        assertTrue(line.contains("monitorWaitUs=351"))
+        assertTrue(line.contains("gattCallUs=97"))
+        val unrelated = buffer.append(stage = "notifyDequeued").logLine()
+        assertTrue("monitorWaitUs" !in unrelated && "gattCallUs" !in unrelated)
+    }
+
     @Test
     fun ringBufferKeepsNewestEventsInOrder() {
         var now = 10L
