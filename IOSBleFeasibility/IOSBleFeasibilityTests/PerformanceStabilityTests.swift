@@ -1597,7 +1597,15 @@ final class PerformanceStabilityTests: XCTestCase {
             savedAt: now
         )
         store.save(snapshot)
-        try await Task.sleep(nanoseconds: 450_000_000)
+        // The debounce starts on the store's utility queue. Wait for the atomic
+        // write in this test's empty directory before reading the snapshot once.
+        let deadline = ProcessInfo.processInfo.systemUptime + 5
+        while !FileManager.default.fileExists(atPath: fileURL.path) {
+            guard ProcessInfo.processInfo.systemUptime < deadline else {
+                return XCTFail("Snapshot was never persisted")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
         let loaded = await loadLastNowPlaying(store, now: now)
         XCTAssertEqual(loaded, snapshot)
 
@@ -5186,6 +5194,16 @@ final class HistoryPreviewTests: XCTestCase {
 }
 
 final class ArtworkValidationLoaderTests: XCTestCase {
+    // Lookups, decoding and writes send callbacks to main from the serial I/O queue.
+    // A callback can enqueue another I/O operation, so drain each stage separately.
+    @MainActor private func drainArtworkIO() async {
+        let drained = expectation(description: "artwork I/O callbacks delivered")
+        ArtworkImageCache.shared.performIO {
+            DispatchQueue.main.async { drained.fulfill() }
+        }
+        await fulfillment(of: [drained], timeout: 10)
+    }
+
     @MainActor func testWriteDeleteAndUnrelatedEvictionDuringPendingLookup() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let delegate = AlbumArtReceiverTestDelegate()
@@ -5214,11 +5232,6 @@ final class ArtworkValidationLoaderTests: XCTestCase {
             await fulfillment(of: [started], timeout: 3)
             return release
         }
-        func drained() async {
-            await withCheckedContinuation { done in
-                ArtworkImageCache.shared.performIO { DispatchQueue.main.async { done.resume() } }
-            }
-        }
         let write = await stallIO()
         receiver.handleIdentity(id: id)
         receiver.handleOffer(id: id)
@@ -5227,7 +5240,7 @@ final class ArtworkValidationLoaderTests: XCTestCase {
         receiver.replaceFixtureArtwork(id: "unrelated", image: nil)
         XCTAssertEqual(receiver.validationReads, 2)
         write.signal()
-        await drained()
+        await drainArtworkIO()
         XCTAssertEqual(receiver.artworkDisplayQuality, .hq)
         XCTAssertEqual(receiver.albumArtImage?.pixelWidth, 610)
         XCTAssertEqual(delegate.commands.filter { $0.command == "ALBUM_ART_REQUEST" }.count, 1)
@@ -5240,7 +5253,7 @@ final class ArtworkValidationLoaderTests: XCTestCase {
         receiver.replaceFixtureArtwork(id: id, image: nil)
         receiver.handleOffer(id: id)
         deletion.signal()
-        await drained()
+        await drainArtworkIO()
         XCTAssertNil(receiver.albumArtImage)
         XCTAssertEqual(receiver.artworkDisplayQuality, .placeholder)
         XCTAssertFalse(delegate.commands.contains { $0.command == "ALBUM_ART_SKIP" })
@@ -5249,15 +5262,19 @@ final class ArtworkValidationLoaderTests: XCTestCase {
 
     @MainActor func testCancelledLookupAndStalledPreviewMetadataCannotReplaceCurrentArtwork() async throws {
         let delegate = AlbumArtReceiverTestDelegate()
-        let receiver = AlbumArtReceiver(delegate: delegate)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let receiver = AlbumArtReceiver(delegate: delegate, cacheDirectory: root)
         let old = UUID().uuidString
         let id = UUID().uuidString
-        defer { receiver.clearCurrentIdentity(reason: "test cleanup") }
+        defer {
+            receiver.clearCurrentIdentity(reason: "test cleanup")
+            try? FileManager.default.removeItem(at: root)
+        }
         let release = DispatchSemaphore(value: 0)
         let entered = expectation(description: "disk is stalled")
         ArtworkImageCache.shared.performIO {
             entered.fulfill()
-            _ = release.wait(timeout: .now() + 5)
+            XCTAssertEqual(release.wait(timeout: .now() + 10), .success)
         }
         await fulfillment(of: [entered], timeout: 3)
         delegate.trackID = old
@@ -5269,13 +5286,13 @@ final class ArtworkValidationLoaderTests: XCTestCase {
         receiver.handleIdentity(id: id)
         receiver.handleOffer(id: id)
         XCTAssertEqual(receiver.validationReads, 2)
-        let requested = expectation(description: "live offer survives cancellation")
-        requested.assertForOverFulfill = false
-        delegate.onCommand = { _, extra in
-            if extra["id"] as? String == id { requested.fulfill() }
-        }
+        XCTAssertTrue(delegate.commands.isEmpty)
         release.signal()
-        await fulfillment(of: [requested], timeout: 3)
+        await drainArtworkIO()
+        let requests = delegate.commands.filter { $0.command == "ALBUM_ART_REQUEST" }
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(requests.first?.extra["id"] as? String, id)
+        XCTAssertEqual(requests.first?.extra["quality"] as? String, "preview")
         XCTAssertFalse(delegate.commands.contains { $0.extra["id"] as? String == old })
 
         let format = UIGraphicsImageRendererFormat()
@@ -5293,15 +5310,19 @@ final class ArtworkValidationLoaderTests: XCTestCase {
             receiver.handleLegacyChunk(id: id, quality: quality, index: 0, base64: data.base64EncodedString())
             receiver.handleLegacyEnd(id: id, quality: quality)
         }
-        let saved = expectation(description: "preview saved")
-        delegate.onLog = { if $0.contains("saved id=\(id) quality=preview") { saved.fulfill() } }
+        var events: [String] = []
+        delegate.onLog = { events.append($0) }
         send("preview")
-        await fulfillment(of: [saved], timeout: 4)
-        XCTAssertEqual(receiver.artworkDisplayQuality, .preview)
-        let rejected = expectation(description: "same size HQ rejected")
-        delegate.onLog = { if $0.contains("no visual upgrade") { rejected.fulfill() } }
+        await drainArtworkIO() // Decode and enqueue the disk write.
+        XCTAssertEqual(receiver.artworkDisplayQuality, .preview, events.joined(separator: "\n"))
+        await drainArtworkIO() // Observe the write result before submitting HQ.
+        XCTAssertEqual(events.filter { $0.contains("saved id=\(id) quality=preview") }.count, 1,
+                       events.joined(separator: "\n"))
+        events.removeAll()
         send("hq")
-        await fulfillment(of: [rejected], timeout: 4)
+        await drainArtworkIO()
+        XCTAssertEqual(events.filter { $0.contains("no visual upgrade") }.count, 1,
+                       events.joined(separator: "\n"))
         XCTAssertEqual(receiver.artworkDisplayQuality, .preview)
     }
 
