@@ -119,7 +119,11 @@ internal object RuntimeLyricLineProjectionPolicy {
 object CurrentTrackRuntimeCache {
     private val lock = Any()
 
-    private var current: CurrentTrackSnapshot? = null
+    // Immutable snapshots are published atomically. BLE cancellation must never take the cache lock.
+    fun publishedTrack(): CurrentTrackSnapshot? = current
+    @Volatile private var current: CurrentTrackSnapshot? = null
+    private var lastLyricsInput: List<LyricManager.LyricLine>? = null
+    private var lastLyricsOutput: List<RuntimeLyricLine>? = null
     private var cacheHit = 0L
     private var cacheMiss = 0L
     private var refreshCount = 0L
@@ -151,6 +155,8 @@ object CurrentTrackRuntimeCache {
                 previous.trackId != trackId ||
                 previous.songKey != songKey
             val base = if (trackChanged) {
+                lastLyricsInput = null
+                lastLyricsOutput = null
                 currentTrackGeneration += 1
                 logger?.invoke(
                     "[RuntimeCache] track changed trackId=$trackId songKey=$songKey " +
@@ -200,11 +206,22 @@ object CurrentTrackRuntimeCache {
         lyricSource: String,
         logger: ((String) -> Unit)? = null
     ) {
-        val runtimeLines = lines.map { it.toRuntimeLine() }
+        // A predictive replacement changes the runtime list even for the same song.
+        val reusable = synchronized(lock) {
+            val track = current
+            if (track?.songKey == songKey && track.lyricLines === lastLyricsOutput &&
+                lastLyricsInput == lines
+            ) track else null
+        }
+        val runtimeLines = reusable?.lyricLines ?: lines.map { it.toRuntimeLine() }
         mutate(logger) { previous, now, startedAt ->
             if (previous == null || previous.songKey != songKey) {
                 previous
             } else {
+                if (reusable == null) {
+                    lastLyricsInput = lines.toList()
+                    lastLyricsOutput = runtimeLines
+                }
                 val projectedPosition = PlaybackPositionAnchorPolicy.projectedPositionMs(
                     positionMs = previous.positionMs,
                     positionAnchorElapsedMs = previous.positionAnchorElapsedMs,
@@ -221,8 +238,8 @@ object CurrentTrackRuntimeCache {
                     hasLyrics = runtimeLines.isNotEmpty(),
                     lyricSource = lyricSource,
                     lyricLines = runtimeLines,
-                    translationLines = runtimeLines.map { it.translation },
-                    romanizationLines = runtimeLines.map { it.romanization },
+                    translationLines = reusable?.translationLines ?: runtimeLines.map { it.translation },
+                    romanizationLines = reusable?.romanizationLines ?: runtimeLines.map { it.romanization },
                     positionMs = projectedPosition,
                     positionAnchorElapsedMs = startedAt,
                     currentLine = findCurrentLineText(runtimeLines, projectedPosition),

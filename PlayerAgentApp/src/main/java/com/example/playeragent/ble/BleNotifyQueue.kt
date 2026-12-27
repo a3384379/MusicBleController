@@ -94,6 +94,7 @@ class BleNotifyQueue(
     private val logger: (String) -> Unit,
     private val localOnlyLogger: (String) -> Unit,
     private val verboseLogger: (String) -> Unit,
+    private val packetSender: ((BluetoothDevice, ByteArray) -> Boolean)? = null,
     private val onNotifySuccess: (deviceAddress: String, type: String) -> Unit = { _, _ -> },
     private val onNotifyFailure: (
         deviceAddress: String,
@@ -106,7 +107,69 @@ class BleNotifyQueue(
     private val handlerThread = HandlerThread("BleNotifyQueue").apply { start() }
     private val handler = Handler(handlerThread.looper)
     private val jobs = ArrayDeque<SendJob>()
-    private val linkProfiles = LinkedHashMap<String, BleLinkProfile>()
+    private val linkProfiles = LinkedHashMap<String, SecondaryPacer>()
+    private var secondaryMode = SecondaryPacer.Mode.OFF
+    private var sendingLink: SecondaryPacer? = null
+    private var submittedMs = 0L
+    private var pacingWake: Runnable? = null
+    private var wakeAt = Long.MAX_VALUE
+    internal var pacingClock: () -> Long = SystemClock::elapsedRealtime
+
+    internal var schedulePacing: (Runnable, Long) -> Unit = { task, delay -> handler.postDelayed(task, delay) }
+
+    @Synchronized internal fun secondaryState(address: String) = linkProfiles[address]?.let {
+        Triple(it.mode, it.disabledForEpoch, it.dueMs)
+    }
+
+    private fun newLink(mtu: Int) = SecondaryPacer(mtu, secondaryMode)
+    private fun link(address: String) = linkProfiles.getOrPut(address) { newLink(DEFAULT_LINK_MTU) }
+
+    internal fun setSecondaryMode(mode: SecondaryPacer.Mode) = runOnQueueThread {
+        synchronized(this) {
+            if (mode != secondaryMode) {
+                secondaryMode = mode
+                val now = pacingClock()
+                for (entry in linkProfiles.entries) {
+                    val old = entry.value
+                    if (old.mtu != 185) continue
+                    val next = newLink(old.mtu)
+                    next.inheritGuard(old, now)
+                    entry.setValue(next)
+                }
+                invalidateWake()
+                handler.post { sendNextPacket() }
+                localOnlyLogger("[SecondaryPacing] mode=$mode")
+            }
+        }
+    }
+
+    internal fun stopSecondaryPilot(address: String) = runOnQueueThread {
+        synchronized(this) { linkProfiles[address]?.stop(pacingClock()) }
+    }
+
+    private fun invalidateWake() {
+        pacingWake?.let(handler::removeCallbacks)
+        pacingWake = null
+        wakeAt = Long.MAX_VALUE
+    }
+
+    private fun wakeAtDeadline(now: Long, delay: Long) {
+        if (wakeAt <= now + delay) return
+        invalidateWake()
+        val task = object : Runnable {
+            override fun run() {
+                synchronized(this@BleNotifyQueue) {
+                    if (pacingWake !== this) return
+                    pacingWake = null
+                    wakeAt = Long.MAX_VALUE
+                    sendNextPacket()
+                }
+            }
+        }
+        pacingWake = task
+        wakeAt = now + delay
+        schedulePacing(task, delay)
+    }
     private val lastServedDeviceByPriority = LinkedHashMap<Priority, String>()
     private var activeJob: SendJob? = null
     private var activePacketIndex = 0
@@ -122,10 +185,12 @@ class BleNotifyQueue(
     private var activeRequestType: String? = null
     private var notifyTimeoutRunnable: Runnable? = null
     private var drainingCancelledCallback = false
+    private var drainingAddress: String? = null
     private var cancelledCallbackDrainRunnable: Runnable? = null
     private val commandResponseQuietWindows =
         CommandResponseQuietWindows(COMMAND_RESPONSE_QUIET_MS)
     private var activeNotifyStartedAtMs = 0L
+    private var activeGattCallUs: Long? = null
     private var activeNotifyDeviceAddress: String? = null
     private var activeNotifyPacketType: String? = null
     private var activeNotifyTraceContext: NotifyTraceContext? = null
@@ -138,7 +203,11 @@ class BleNotifyQueue(
     private fun resetLinkProfileOnQueue(address: String, mtu: Int) {
         if (address.isBlank()) return
         commandResponseQuietWindows.remove(address)
-        linkProfiles[address] = BleLinkProfile(mtu)
+        linkProfiles[address] = newLink(mtu)
+        if (pacingWake != null) {
+            invalidateWake()
+            handler.post { sendNextPacket() }
+        }
         localOnlyLogger("[BleLink] reset device=$address mtu=$mtu")
     }
 
@@ -149,7 +218,12 @@ class BleNotifyQueue(
     @Synchronized
     private fun updateLinkMtuOnQueue(address: String, mtu: Int) {
         if (address.isBlank() || mtu <= 0) return
-        linkProfiles.getOrPut(address) { BleLinkProfile(mtu) }.updateMtu(mtu)
+        if (linkProfiles[address]?.mtu == mtu) return
+        linkProfiles[address] = newLink(mtu)
+        if (pacingWake != null) {
+            invalidateWake()
+            handler.post { sendNextPacket() }
+        }
         localOnlyLogger("[BleLink] mtu device=$address mtu=$mtu pacing reset")
     }
 
@@ -158,7 +232,12 @@ class BleNotifyQueue(
         type: String,
         value: ByteArray,
         delayAfterMs: Long = SHORT_MESSAGE_DELAY_MS,
-        traceContext: NotifyTraceContext? = null
+        traceContext: NotifyTraceContext? = null,
+        shouldCancel: (() -> Boolean)? = null,
+        firstSubmission: AtomicBoolean? = null,
+        historyKey: HistoryResponseKey? = null,
+        onComplete: (() -> Unit)? = null,
+        onFailure: (() -> Unit)? = null
     ) {
         enqueueJob(
             SendJob(
@@ -172,6 +251,11 @@ class BleNotifyQueue(
                     )
                 ),
                 isLongJob = false,
+                historyKey = historyKey,
+                onComplete = onComplete, onFailure = onFailure,
+                priority = if (type == "playHistoryError") priorityFor(type) else Priority.P0_REALTIME,
+                firstSubmission = firstSubmission,
+                shouldCancel = shouldCancel,
                 traceContext = traceContext
             )
         )
@@ -182,9 +266,14 @@ class BleNotifyQueue(
      * Older Sony Bluetooth stacks can otherwise acknowledge sendResponse() locally while the
      * iOS client never receives its write callback during a dense album-art transfer.
      */
-    @Synchronized
-    fun onCommandWriteReceived(deviceAddress: String) {
-        reserveCommandResponseWindow(deviceAddress, SystemClock.elapsedRealtime())
+    fun onCommandWriteReceived(deviceAddress: String): Long? {
+        val start = if (RealtimeTrace.enabled) SystemClock.elapsedRealtimeNanos() else 0L
+        return synchronized(this) {
+            // Sample at entry, before bookkeeping, without changing the monitor or quiet window.
+            val waited = if (start == 0L) null else (SystemClock.elapsedRealtimeNanos() - start) / 1_000L
+            reserveCommandResponseWindow(deviceAddress, SystemClock.elapsedRealtime())
+            waited
+        }
     }
 
     @Synchronized
@@ -215,10 +304,13 @@ class BleNotifyQueue(
         packets: List<Packet>,
         priority: Priority = priorityFor(type),
         maxSendDurationMs: Long? = null,
+        shouldPause: (() -> Boolean)? = null,
+        firstSubmission: AtomicBoolean? = null,
         shouldCancel: (() -> Boolean)? = null,
         onComplete: (() -> Unit)? = null,
         onFailure: (() -> Unit)? = null,
-        traceContext: NotifyTraceContext? = null
+        traceContext: NotifyTraceContext? = null,
+        secondaryTransferId: String? = null
     ) {
         if (packets.isEmpty()) {
             return
@@ -228,9 +320,12 @@ class BleNotifyQueue(
                 type = type,
                 device = device,
                 packets = packets,
+                secondaryTransferId = secondaryTransferId,
                 isLongJob = true,
                 priority = priority,
                 maxSendDurationMs = maxSendDurationMs,
+                shouldPause = shouldPause,
+                firstSubmission = firstSubmission,
                 shouldCancel = shouldCancel,
                 onComplete = onComplete,
                 onFailure = onFailure,
@@ -361,6 +456,7 @@ class BleNotifyQueue(
             )
         }
         if (activeJobRemoved) {
+            invalidateWake()
             // Never clear the HandlerThread wholesale here: another device
             // may already have queued an enqueue/callback action. The stale
             // sendNext runnables are harmless and the active timeout is the
@@ -378,7 +474,7 @@ class BleNotifyQueue(
             interleavedDelayAfterMs = SHORT_MESSAGE_DELAY_MS
         }
         if (removedJobs.isNotEmpty() || activeJobRemoved) {
-            if (notificationInFlight) {
+            if (activeJobRemoved && notificationInFlight) {
                 beginCancelledCallbackDrain("cancelled active notify")
             } else {
                 handler.post { sendNextPacket() }
@@ -387,12 +483,14 @@ class BleNotifyQueue(
     }
 
     fun onNotificationSent(deviceAddress: String?, status: Int) {
-        runOnQueueThread { onNotificationSentOnQueue(deviceAddress, status) }
+        val entry = pacingClock()
+        runOnQueueThread { onNotificationSentOnQueue(deviceAddress, status, entry) }
     }
 
     @Synchronized
-    private fun onNotificationSentOnQueue(deviceAddress: String?, status: Int) {
+    private fun onNotificationSentOnQueue(deviceAddress: String?, status: Int, entry: Long) {
         if (drainingCancelledCallback) {
+            if (deviceAddress != null && drainingAddress != null && deviceAddress != drainingAddress) return
             logger("[BleNotifyQueue] ignored callback status=$status while draining cancelled notify")
             finishCancelledCallbackDrain()
             return
@@ -416,6 +514,9 @@ class BleNotifyQueue(
             ?.takeIf { it.isNotBlank() }
             ?: activeNotifyDeviceAddress
             ?: job.device.address
+        val callbackNow = pacingClock()
+        val submittedAt = submittedMs
+        val matched = sendingLink?.takeIf { it === linkProfiles[callbackAddress] }
         val callbackType = activeNotifyPacketType
         val callbackTraceContext = activeNotifyTraceContext
         val callbackRttMs = if (activeNotifyStartedAtMs > 0L) {
@@ -425,6 +526,7 @@ class BleNotifyQueue(
         }
         RealtimeTrace.record(
             stage = "notifyCallback",
+            gattCallUs = activeGattCallUs,
             payloadType = callbackType ?: job.type,
             processingMs = callbackRttMs,
             chunkIndex = activePacketIndex,
@@ -474,9 +576,9 @@ class BleNotifyQueue(
             interleavedPacketType = null
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 dispatchNotifySuccess(callbackAddress, type)
-                recordAdaptiveSuccess(type, callbackAddress, callbackRttMs)
+                if (matched != null) recordAdaptiveSuccess(type, callbackAddress, callbackRttMs)
             } else {
-                recordAdaptiveFailure(type, callbackAddress)
+                if (matched != null) recordAdaptiveFailure(type, callbackAddress)
                 logger("[BleNotifyQueue] interleaved notify failed type=$type status=$status")
                 dispatchNotifyFailure(callbackAddress, type, status, "callback_failed")
             }
@@ -487,7 +589,7 @@ class BleNotifyQueue(
         val packet = job.packets.getOrNull(activePacketIndex)
         if (status != BluetoothGatt.GATT_SUCCESS) {
             val type = packet?.type ?: callbackType ?: job.type
-            recordAdaptiveFailure(type, callbackAddress)
+            if (matched != null) recordAdaptiveFailure(type, callbackAddress)
             logger(
                 "[BleNotifyQueue] notify failed " +
                     "type=$type status=$status"
@@ -497,12 +599,48 @@ class BleNotifyQueue(
             return
         } else {
             dispatchNotifySuccess(callbackAddress, packet?.type ?: job.type)
-            packet?.let {
-                recordAdaptiveSuccess(it.type, callbackAddress, callbackRttMs)
+            if (packet != null && matched != null) {
+                val secondary = payloadKind(packet.type) == BleLinkProfile.PayloadKind.SECONDARY
+                val wait = if (secondary && matched.enabled) {
+                    matched.success(submittedAt, callbackNow)
+                } else {
+                    recordAdaptiveSuccess(packet.type, callbackAddress, callbackRttMs)
+                    if (secondary && matched.mtu == 185) matched.reserve(callbackNow, packet.delayAfterMs)
+                    packet.delayAfterMs
+                }
+                job.pacingStats?.record(
+                    submittedAt, callbackNow, if (activePacketIndex < job.packets.lastIndex) wait else 0L,
+                    matched.disabledForEpoch, entry
+                )
             }
         }
         activePacketIndex += 1
         job.packetsSinceYield += 1
+        if (packet != null && payloadKind(packet.type) == BleLinkProfile.PayloadKind.SECONDARY &&
+            (matched == null || matched.mtu == 185)
+        ) {
+            if (matched == null) linkProfiles[callbackAddress]?.guardAfterChange(callbackNow)
+            // P0 can use the next slot in every mode. Schedule just one wake
+            // for an uninterrupted transfer, rather than draining twice per frame.
+            val next = job.packets.getOrNull(activePacketIndex)
+            if (matched != null && next != null &&
+                payloadKind(next.type) == BleLinkProfile.PayloadKind.SECONDARY &&
+                latestInterleavedPackets.isEmpty() && !shouldYieldToPendingJob(job)
+            ) {
+                val tick = pacingClock()
+                val quiet = commandResponseQuietWindows.remainingDelayMs(
+                    callbackAddress, next.type, SystemClock.elapsedRealtime()
+                )
+                if (quiet > 0) job.pacingStats?.quiet(tick, quiet)
+                val delay = matched.remaining(tick, quiet)
+                if (delay > 0L) {
+                    wakeAtDeadline(tick, delay)
+                    return
+                }
+            }
+            handler.post { sendNextPacket() }
+            return
+        }
         val delay = packet?.let {
             adaptiveDelayFor(it, callbackAddress)
         } ?: SHORT_MESSAGE_DELAY_MS
@@ -520,6 +658,7 @@ class BleNotifyQueue(
         latestInterleavedPackets.entries.removeAll { it.value.device.address == address }
         commandResponseQuietWindows.remove(address)
         linkProfiles.remove(address)
+        invalidateWake()
         lastServedDeviceByPriority.entries.removeAll { it.value == address }
         val activeDeviceRemoved = activeJob?.device?.address == address ||
             activeNotifyDeviceAddress == address
@@ -557,6 +696,7 @@ class BleNotifyQueue(
         jobs.clear()
         latestInterleavedPackets.clear()
         linkProfiles.clear()
+        invalidateWake()
         lastServedDeviceByPriority.clear()
         interleavedPacketInFlight = false
         interleavedPacketType = null
@@ -570,6 +710,7 @@ class BleNotifyQueue(
         activeRequestId += 1
         clearActiveNotifyMetrics()
         cancelNotifyTimeout()
+        drainingAddress = null
         drainingCancelledCallback = false
         cancelledCallbackDrainRunnable = null
     }
@@ -586,6 +727,7 @@ class BleNotifyQueue(
         jobs.clear()
         latestInterleavedPackets.clear()
         linkProfiles.clear()
+        invalidateWake()
         lastServedDeviceByPriority.clear()
         interleavedPacketInFlight = false
         interleavedPacketType = null
@@ -598,6 +740,7 @@ class BleNotifyQueue(
         activeRequestId += 1
         clearActiveNotifyMetrics()
         cancelNotifyTimeout()
+        drainingAddress = null
         drainingCancelledCallback = false
         cancelledCallbackDrainRunnable = null
     }
@@ -619,6 +762,8 @@ class BleNotifyQueue(
 
     @Synchronized
     private fun enqueueJobOnQueue(job: SendJob) {
+        val key = job.historyKey
+        if (key != null && (activeJob?.historyKey == key || jobs.any { it.historyKey == key })) return
         if (!job.isLongJob && shouldCoalesceShortType(job.type)) {
             val coalesced = jobs.filter {
                 !it.isLongJob &&
@@ -678,6 +823,7 @@ class BleNotifyQueue(
         }
 
         var job = activeJob ?: return
+        // The job may be parked on its very first frame by the previous transfer's guard.
         if (shouldYieldToPendingJob(job)) {
             RealtimeTrace.record(
                 stage = "notifyPreempted",
@@ -687,6 +833,7 @@ class BleNotifyQueue(
                 result = "yielded",
                 reason = "higher_priority_pending"
             )
+            job.pacingStats?.defer(pacingClock(), validation = false)
             job.nextPacketIndex = activePacketIndex
             job.packetsSinceYield = 0
             jobs.addFirst(job)
@@ -696,7 +843,7 @@ class BleNotifyQueue(
             activateJob(pollNextJob() ?: return)
             job = activeJob ?: return
         }
-        if (job.shouldCancel?.invoke() == true) {
+        if (activePacketIndex < job.packets.size && job.shouldCancel?.invoke() == true) {
             RealtimeTrace.record(
                 stage = "notifyCancelled",
                 payloadType = job.type,
@@ -704,6 +851,16 @@ class BleNotifyQueue(
                 reason = "stale_generation"
             )
             failJob(job, "cancelled")
+            activeJob = null
+            activePacketIndex = 0
+            activeJobStartedAtMs = 0L
+            handler.post { sendNextPacket() }
+            return
+        }
+        if (activePacketIndex < job.packets.size && job.shouldPause?.invoke() == true) {
+            job.pacingStats?.defer(pacingClock(), validation = true)
+            job.nextPacketIndex = activePacketIndex
+            jobs.addLast(job)
             activeJob = null
             activePacketIndex = 0
             activeJobStartedAtMs = 0L
@@ -726,6 +883,7 @@ class BleNotifyQueue(
             handler.post { sendNextPacket() }
             return
         }
+        job.pacingStats?.resume(pacingClock())
         val interleaveInterval = interleaveIntervalFor(job.type)
         if (interleaveInterval > 0 &&
             activePacketIndex > 0 &&
@@ -737,7 +895,8 @@ class BleNotifyQueue(
             ) {
                 val server = serverProvider()
                 val characteristic = characteristicProvider()
-                if (server != null && characteristic != null) {
+                if (packetSender != null || (server != null && characteristic != null)) {
+                    job.pacingStats?.defer(pacingClock(), validation = false)
                     interleavedDelayAfterMs = interleaved.packet.delayAfterMs
                     interleavedPacketInFlight = true
                     interleavedPacketType = interleaved.packet.type
@@ -757,13 +916,12 @@ class BleNotifyQueue(
                         isSavedEvent = false,
                         message = "[BleNotifyQueue] latest ${interleaved.packet.type} flushed during long job"
                     )
-                    val requested = notify(
-                        server,
-                        characteristic,
-                        interleaved.device,
-                        interleaved.packet.value
-                    )
+                    val requested = timeSubmission {
+                        packetSender?.invoke(interleaved.device, interleaved.packet.value)
+                            ?: notify(requireNotNull(server), requireNotNull(characteristic), interleaved.device, interleaved.packet.value)
+                    }
                     if (!requested) {
+                        recordAdaptiveFailure(interleaved.packet.type, interleaved.device.address)
                         dispatchNotifyFailure(
                             interleaved.device.address,
                             interleaved.packet.type,
@@ -815,7 +973,7 @@ class BleNotifyQueue(
             activeJob = null
             activePacketIndex = 0
             activeJobStartedAtMs = 0L
-            if (job.isLongJob && !job.failed) {
+            if (!job.failed && (job.onComplete != null || job.pacingStats != null)) {
                 dispatchJobComplete(job)
             }
             // Terminal callbacks can enter BleGattServerManager. Queue the
@@ -827,6 +985,24 @@ class BleNotifyQueue(
 
         val packet = job.packets[activePacketIndex]
         val nowMs = SystemClock.elapsedRealtime()
+        // A newly enqueued job or validation completion may wake us early.
+        // Keep the current job selected until its normal priority/yield boundary.
+        if (payloadKind(packet.type) == BleLinkProfile.PayloadKind.SECONDARY) {
+            val pacer = link(job.device.address)
+            val tick = pacingClock()
+            val remaining = pacer.remaining(tick, 0)
+            if (remaining > 0L || pacer.mtu == 185) {
+                val quiet = commandResponseQuietWindows.remainingDelayMs(job.device.address, packet.type, nowMs)
+                if (quiet > 0L) job.pacingStats?.quiet(tick, quiet)
+                if (remaining > 0L || quiet > 0L) {
+                    wakeAtDeadline(tick, maxOf(remaining, quiet))
+                    return
+                }
+            }
+            if (pacingWake != null) {
+                invalidateWake()
+            }
+        }
         val quietDelayMs = commandResponseQuietWindows.remainingDelayMs(
             deviceAddress = job.device.address,
             packetType = packet.type,
@@ -859,7 +1035,7 @@ class BleNotifyQueue(
         }
         val server = serverProvider()
         val characteristic = characteristicProvider()
-        if (server == null || characteristic == null) {
+        if (packetSender == null && (server == null || characteristic == null)) {
             logger("[BleNotifyQueue] send failed: GATT server unavailable")
             failJob(job, "GATT server unavailable")
             activeJob = null
@@ -869,6 +1045,8 @@ class BleNotifyQueue(
             return
         }
 
+        // A quiet-window deferral is not a send. Repacking is safe until this point.
+        job.firstSubmission?.set(true)
         notificationInFlight = true
         activeRequestType = packet.type
         markNotifyStarted(job.device.address, packet.type, job.traceContext)
@@ -894,41 +1072,31 @@ class BleNotifyQueue(
             queueWaitMs = (SystemClock.elapsedRealtime() - job.enqueuedAtMs).coerceAtLeast(0L),
             result = "requested"
         )
-        val requested = notify(server, characteristic, job.device, packet.value)
-        if (job.type == "albumArt") {
+        job.pacingStats?.let {
+            it.mode = sendingLink?.mode ?: SecondaryPacer.Mode.OFF
+            it.mtu = sendingLink?.mtu ?: DEFAULT_LINK_MTU
+            it.submitted(pacingClock(), packet.value.size, sendingLink?.trained == true)
+        }
+        val requested = timeSubmission {
+            packetSender?.invoke(job.device, packet.value)
+                ?: notify(requireNotNull(server), requireNotNull(characteristic), job.device, packet.value)
+        }
+        if (requested && job.type == "albumArt") {
             logAlbumArtPacketProgress(job, packet)
         }
-        val sendLog = "[BleNotifyQueue] send type=${packet.type} bytes=${packet.value.size}"
-        when {
-            packet.type == "mediaFieldDumpChunk" -> {
-                // The dump contents are intentionally kept out of normal logs.
-            }
-            packet.type == "fullLyricsChunk" -> {
-                if (LogConfig.DEBUG_VERBOSE_LOG) {
-                    verboseLogger(sendLog)
-                }
-            }
-            packet.type == "trackInfoChunk" -> {
-                if (LogConfig.DEBUG_VERBOSE_LOG) {
-                    verboseLogger(sendLog)
-                }
-            }
-            packet.type == "logChunk" ||
-                packet.type == "albumArtChunk" ||
-                packet.type == "albumArtBinaryChunk" -> {
+        when (packet.type) {
+            "mediaFieldDumpChunk" -> Unit
+            "logChunk", "albumArtChunk", "albumArtBinaryChunk" -> {
                 if (activePacketIndex % CHUNK_PROGRESS_INTERVAL == 0) {
                     localOnlyLogger(
-                        "$sendLog index=$activePacketIndex/${job.packets.size}"
+                        "[BleNotifyQueue] send type=${packet.type} bytes=${packet.value.size} " +
+                            "index=$activePacketIndex/${job.packets.size}"
                     )
                 }
             }
-            packet.type == "playbackState" ||
-                packet.type == "volumeState" -> {
-                if (LogConfig.DEBUG_VERBOSE_LOG) {
-                    verboseLogger(sendLog)
-                }
+            else -> if (LogConfig.DEBUG_VERBOSE_LOG) {
+                verboseLogger("[BleNotifyQueue] send type=${packet.type} bytes=${packet.value.size}")
             }
-            LogConfig.DEBUG_VERBOSE_LOG -> verboseLogger(sendLog)
         }
 
         if (!requested) {
@@ -970,6 +1138,7 @@ class BleNotifyQueue(
                 val job = activeJob
                 RealtimeTrace.record(
                     stage = "notifyTimeout",
+                    gattCallUs = activeGattCallUs,
                     payloadType = type,
                     processingMs = if (activeNotifyStartedAtMs > 0L) {
                         SystemClock.elapsedRealtime() - activeNotifyStartedAtMs
@@ -983,7 +1152,7 @@ class BleNotifyQueue(
                 )
                 logger("[BleNotifyQueue] notify callback timeout type=$type job=${job?.type}")
                 val address = activeNotifyDeviceAddress ?: job?.device?.address.orEmpty()
-                recordAdaptiveFailure(type, address)
+                if (sendingLink === linkProfiles[address]) recordAdaptiveFailure(type, address)
                 dispatchNotifyFailure(
                     address,
                     type,
@@ -1000,7 +1169,6 @@ class BleNotifyQueue(
                 interleavedPacketInFlight = false
                 interleavedPacketType = null
                 activeRequestType = null
-                clearActiveNotifyMetrics()
                 beginCancelledCallbackDrain("notify callback timeout")
             }
         }
@@ -1016,6 +1184,7 @@ class BleNotifyQueue(
 
     private fun beginCancelledCallbackDrain(reason: String) {
         cancelNotifyTimeout()
+        drainingAddress = activeNotifyDeviceAddress
         drainingCancelledCallback = true
         notificationInFlight = false
         activeRequestType = null
@@ -1037,25 +1206,21 @@ class BleNotifyQueue(
     private fun finishCancelledCallbackDrain() {
         cancelledCallbackDrainRunnable?.let(handler::removeCallbacks)
         cancelledCallbackDrainRunnable = null
+        drainingAddress = null
         drainingCancelledCallback = false
         handler.postDelayed({ sendNextPacket() }, SHORT_MESSAGE_DELAY_MS)
     }
 
     private fun pollInterleavedPacket(deviceAddress: String): InterleavedPacket? {
-        val preferredTypes = listOf(
-            "trackInfo",
-            "playbackState",
-            "volumeState",
-            "currentWord"
-        )
-        val selectedKey = preferredTypes
-            .map { type -> interleavedPacketKey(deviceAddress, type) }
-            .firstOrNull(latestInterleavedPackets::containsKey)
-            ?: latestInterleavedPackets.entries.firstOrNull {
-                it.value.device.address == deviceAddress
-            }?.key
-            ?: return null
-        return latestInterleavedPackets.remove(selectedKey)
+        if (latestInterleavedPackets.isEmpty()) return null
+        for (type in INTERLEAVED_PRIORITY) {
+            val key = interleavedPacketKey(deviceAddress, type)
+            latestInterleavedPackets.remove(key)?.let { return it }
+        }
+        val key = latestInterleavedPackets.entries.firstOrNull {
+            it.value.device.address == deviceAddress
+        }?.key ?: return null
+        return latestInterleavedPackets.remove(key)
     }
 
     private fun markJobFailed(job: SendJob, reason: String) {
@@ -1096,9 +1261,7 @@ class BleNotifyQueue(
                 logger("[AlbumArt-Sony] queue snapshot=${snapshot()}")
             }
             "albumArtBinaryChunk", "albumArtChunk" -> {
-                val sent = job.packets
-                    .take(activePacketIndex + 1)
-                    .count { it.type == "albumArtBinaryChunk" || it.type == "albumArtChunk" }
+                val sent = ++job.submittedArtChunks
                 if (sent == 1 || sent % 20 == 0 || sent == job.chunkCount) {
                     logger(
                         "[AlbumArt-Sony] chunk progress id=${job.albumArtId} " +
@@ -1132,13 +1295,22 @@ class BleNotifyQueue(
      * while querying this queue, which otherwise creates an AB/BA deadlock.
      */
     private fun dispatchJobComplete(job: SendJob) {
+        reportSecondary(job, "complete")
         job.terminalCallbackGate.dispatch(
             post = { callback -> handler.post(callback) },
             callback = job.onComplete
         )
     }
 
+    private fun reportSecondary(job: SendJob, result: String) {
+        val stats = job.pacingStats ?: return
+        val now = pacingClock()
+        stats.resume(now)
+        handler.post { localOnlyLogger(stats.summary(job.enqueuedAtMs, now, result, job.secondaryTransferId)) }
+    }
+
     private fun dispatchJobFailure(job: SendJob) {
+        reportSecondary(job, "failed")
         job.terminalCallbackGate.dispatch(
             post = { callback -> handler.post(callback) },
             callback = job.onFailure
@@ -1197,10 +1369,14 @@ class BleNotifyQueue(
         }
     }
 
+    fun wakeAfterValidation() { handler.post { sendNextPacket() } }
+
     private fun pollNextJob(
         eligible: (SendJob) -> Boolean = { true }
     ): SendJob? {
-        val candidates = jobs.filter(eligible)
+        val candidates = jobs.filter {
+            eligible(it) && (it.nextPacketIndex >= it.packets.size || it.shouldPause?.invoke() != true)
+        }
         val priority = candidates.minOfOrNull { it.priority.rank } ?: return null
         val priorityValue = Priority.entries.first { it.rank == priority }
         val previousAddress = lastServedDeviceByPriority[priorityValue]
@@ -1213,34 +1389,35 @@ class BleNotifyQueue(
     }
 
     private fun shouldYieldToPendingJob(job: SendJob): Boolean {
+        if (activePacketIndex == 0 && job.type == "lyricSecondary" && pacingWake != null &&
+            jobs.any { it.priority == Priority.P0_REALTIME && it.shouldPause?.invoke() != true }
+        ) return true
         if (activePacketIndex <= 0 || jobs.isEmpty()) {
             return false
         }
-        val waitingPriority = jobs.minOfOrNull { it.priority.rank } ?: return false
-        if (waitingPriority > job.priority.rank) {
-            return false
-        }
-        if (waitingPriority == job.priority.rank) {
-            val anotherDeviceWaiting = jobs.any {
-                it.priority == job.priority && it.device.address != job.device.address
+        // Lower priorities never preempt this job. Do not evaluate their
+        // pause predicates (or allocate a sequence) in the per-frame path.
+        var waiting: Priority? = null
+        var peerReady = false
+        for (candidate in jobs) {
+            val priority = candidate.priority
+            if (priority.rank > job.priority.rank || candidate.shouldPause?.invoke() == true) continue
+            if (priority == Priority.P0_REALTIME && priority.rank < job.priority.rank) {
+                return shouldYieldForPriorities(job.priority, priority, job.packetsSinceYield)
             }
-            return shouldYieldToPeerAtSamePriority(
-                priority = job.priority,
-                packetsSinceYield = job.packetsSinceYield,
-                anotherDeviceWaiting = anotherDeviceWaiting
-            )
+            if (waiting == null || priority.rank < waiting.rank) waiting = priority
+            if (priority == job.priority && candidate.device.address != job.device.address) peerReady = true
         }
-        return shouldYieldForPriorities(
-            active = job.priority,
-            waiting = Priority.entries.first { it.rank == waitingPriority },
-            packetsSinceYield = job.packetsSinceYield
-        )
+        val next = waiting ?: return false
+        return if (next == job.priority) {
+            shouldYieldToPeerAtSamePriority(job.priority, job.packetsSinceYield, peerReady)
+        } else {
+            shouldYieldForPriorities(job.priority, next, job.packetsSinceYield)
+        }
     }
 
     private fun adaptiveDelayFor(packet: Packet, address: String): Long {
-        val profile = linkProfiles.getOrPut(address) {
-            BleLinkProfile(DEFAULT_LINK_MTU)
-        }
+        val profile = link(address).profile
         return profile.delayFor(payloadKind(packet.type), packet.delayAfterMs)
     }
 
@@ -1250,9 +1427,7 @@ class BleNotifyQueue(
         callbackRttMs: Long
     ) {
         if (address.isBlank()) return
-        val profile = linkProfiles.getOrPut(address) {
-            BleLinkProfile(DEFAULT_LINK_MTU)
-        }
+        val profile = link(address).profile
         val beforeJson = profile.jsonDelayMs
         val beforeBinary = profile.binaryDelayMs
         val beforeArtwork = profile.artworkDelayMs
@@ -1274,10 +1449,9 @@ class BleNotifyQueue(
 
     private fun recordAdaptiveFailure(type: String, address: String) {
         if (address.isBlank()) return
-        val profile = linkProfiles.getOrPut(address) {
-            BleLinkProfile(DEFAULT_LINK_MTU)
-        }
+        val profile = link(address).profile
         profile.recordFailure(payloadKind(type))
+        link(address).stop(pacingClock())
         logger(
             "[BleLink] backoff device=$address type=$type " +
                 "jsonDelayMs=${profile.jsonDelayMs} " +
@@ -1293,6 +1467,10 @@ class BleNotifyQueue(
                 BleLinkProfile.PayloadKind.BINARY_LYRIC
             type == "albumArtBinaryChunk" ->
                 BleLinkProfile.PayloadKind.BINARY_ARTWORK
+            type == "historyPayloadStart" || type == "historyPayloadChunk" ||
+                type == "historyPayloadEnd" -> BleLinkProfile.PayloadKind.HISTORY
+            type == "lyricSecondaryStart" || type == "lyricSecondaryPart" ||
+                type == "lyricSecondaryEnd" -> BleLinkProfile.PayloadKind.SECONDARY
             type in JSON_LYRIC_PACKET_TYPES ->
                 BleLinkProfile.PayloadKind.JSON_LYRIC
             else -> BleLinkProfile.PayloadKind.OTHER
@@ -1304,13 +1482,32 @@ class BleNotifyQueue(
         type: String,
         traceContext: NotifyTraceContext?
     ) {
+        sendingLink = link(address)
         activeNotifyStartedAtMs = SystemClock.elapsedRealtime()
         activeNotifyDeviceAddress = address
         activeNotifyPacketType = type
         activeNotifyTraceContext = traceContext
     }
 
+    // Attach the synchronous submission time to the existing event. Callback RTT
+    // includes scheduling and radio time and must not be treated as monitor hold time.
+    private inline fun timeSubmission(send: () -> Boolean): Boolean {
+        activeGattCallUs = null
+        submittedMs = pacingClock()
+        if (!RealtimeTrace.enabled) return send()
+        val start = SystemClock.elapsedRealtimeNanos()
+        val accepted = send()
+        activeGattCallUs = (SystemClock.elapsedRealtimeNanos() - start) / 1_000L
+        if (!accepted) {
+            RealtimeTrace.record(stage = "notifyRejected", payloadType = activeNotifyPacketType,
+                gattCallUs = activeGattCallUs, result = "failure", reason = "request_rejected")
+        }
+        return accepted
+    }
+
     private fun clearActiveNotifyMetrics() {
+        activeGattCallUs = null
+        sendingLink = null
         activeNotifyStartedAtMs = 0L
         activeNotifyDeviceAddress = null
         activeNotifyPacketType = null
@@ -1468,8 +1665,12 @@ class BleNotifyQueue(
         val device: BluetoothDevice,
         val packets: List<Packet>,
         val isLongJob: Boolean,
+        val secondaryTransferId: String? = null,
+        val historyKey: HistoryResponseKey? = null,
         val priority: Priority = Priority.P0_REALTIME,
         val maxSendDurationMs: Long? = null,
+        val firstSubmission: AtomicBoolean? = null,
+        val shouldPause: (() -> Boolean)? = null,
         val shouldCancel: (() -> Boolean)? = null,
         val onComplete: (() -> Unit)? = null,
         val onFailure: (() -> Unit)? = null,
@@ -1483,34 +1684,26 @@ class BleNotifyQueue(
             BleQueueTerminalCallbackGate(),
         val traceContext: NotifyTraceContext? = null
     ) {
-        val chunkCount: Int
-            get() = packets.count {
-                it.type == "albumArtChunk" || it.type == "logChunk"
-                    || it.type == "albumArtBinaryChunk"
-                    || it.type == "mediaFieldDumpChunk"
-                    || it.type == "trackInfoChunk"
-                    || it.type == "fullLyricsChunk"
-                    || it.type == "fullLyricsBinaryChunk"
-                    || it.type == "historyPayloadChunk"
-            }
-
-        val albumArtId: String
-            get() = albumArtEndField("id")
-
-        val albumArtQuality: String
-            get() = albumArtEndField("quality")
-
-        private fun albumArtEndField(name: String): String {
-            val endPacket = packets.lastOrNull {
-                it.type == "albumArtEnd" || it.type == "albumArtBinaryEnd"
-            } ?: return ""
-            return try {
-                JSONObject(endPacket.value.toString(Charsets.UTF_8))
-                    .optString(name)
-            } catch (_: Exception) {
-                ""
-            }
+        val pacingStats = if (type == "lyricSecondary") SecondaryStats() else null
+        // Count once when building the job, never walk or copy growing prefixes
+        // from the BLE thread. Progress survives a yield and resume.
+        var submittedArtChunks = 0
+        val chunkCount = if (!isLongJob) 0 else packets.count {
+            it.type == "albumArtChunk" || it.type == "logChunk"
+                || it.type == "albumArtBinaryChunk"
+                || it.type == "mediaFieldDumpChunk"
+                || it.type == "trackInfoChunk"
+                || it.type == "fullLyricsChunk"
+                || it.type == "fullLyricsBinaryChunk"
+                || it.type == "historyPayloadChunk" || it.type == "lyricSecondaryPart"
         }
+        private val artEnd = if (type == "albumArt") {
+            packets.lastOrNull { it.type == "albumArtEnd" || it.type == "albumArtBinaryEnd" }?.let {
+                runCatching { JSONObject(it.value.toString(Charsets.UTF_8)) }.getOrNull()
+            }
+        } else null
+        val albumArtId = artEnd?.optString("id").orEmpty()
+        val albumArtQuality = artEnd?.optString("quality").orEmpty()
     }
 
     companion object {
@@ -1537,6 +1730,7 @@ class BleNotifyQueue(
             "lyricWindowChunk",
             "lyricWindowEnd"
         )
+        private val INTERLEAVED_PRIORITY = arrayOf("trackInfo", "playbackState", "volumeState", "currentWord")
         private val COALESCIBLE_SHORT_TYPES = setOf(
             "playbackState",
             "currentWord",
@@ -1558,7 +1752,7 @@ class BleNotifyQueue(
             return when (type) {
                 "trackInfo", "playbackState", "currentWord", "pong",
                 "volumeState", "controlResponse" -> Priority.P0_REALTIME
-                "lyricWindow" -> Priority.P1_INTERACTIVE
+                "lyricWindow", "playHistoryError" -> Priority.P1_INTERACTIVE
                 "fullLyrics", "lyricSecondary" -> Priority.P2_BULK
                 "albumArt", "remoteLog", "mediaFieldDump", "qrcDump",
                 "playHistory", "playStats" -> Priority.P3_BACKGROUND
@@ -1630,3 +1824,6 @@ class BleNotifyQueue(
         P3_BACKGROUND(3)
     }
 }
+
+// The subscription is unique even when a device reconnects with the same address.
+data class HistoryResponseKey(val subscription: Any, val requestId: String)

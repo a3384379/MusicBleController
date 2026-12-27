@@ -8,6 +8,7 @@ import android.util.Base64
 import com.example.controllerapp.data.ControllerLogStore
 import com.example.controllerapp.data.ControllerPreferences
 import com.example.controllerapp.data.NowPlayingSnapshotStore
+import com.example.controllerapp.data.RestoredNowPlayingSnapshot
 import com.example.controllerapp.history.PlaybackHistoryCoordinator
 import com.example.controllerapp.data.PlaybackHistoryDao
 import com.example.controllerapp.media.ArtworkCache
@@ -28,6 +29,10 @@ import com.example.controllerapp.model.LyricDisplayMode
 import com.example.controllerapp.model.LyricLine
 import com.example.controllerapp.model.LyricLoadingStage
 import com.example.controllerapp.model.LyricsState
+import com.example.controllerapp.model.SecondaryPhase
+import com.example.controllerapp.model.SecondaryProgress
+import com.example.controllerapp.model.SecondaryDisplaySample
+import kotlinx.coroutines.flow.filterNotNull
 import com.example.controllerapp.model.PlaybackPerformanceMode
 import com.example.controllerapp.model.PlaybackState
 import com.example.controllerapp.protocol.CapabilityPolicy
@@ -44,6 +49,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -70,7 +76,8 @@ class ControllerRepository(
     historyDao: PlaybackHistoryDao,
     val logStore: ControllerLogStore,
     historyDispatcher: CoroutineDispatcher? = null,
-    historyTimeoutMs: Long = 8_000L
+    historyTimeoutMs: Long = 8_000L,
+    snapshotDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -80,14 +87,25 @@ class ControllerRepository(
         }.asCoroutineDispatcher()
     private val mediaScope = CoroutineScope(SupervisorJob() + mediaDispatcher)
     private val artworkCache = ArtworkCache(appContext)
-    private val snapshotStore = NowPlayingSnapshotStore(appContext)
+    private val snapshotStore = NowPlayingSnapshotStore(appContext, snapshotDispatcher)
+    private val snapshotSignals = Channel<Unit>(Channel.CONFLATED)
+    private var snapshotClearPending = false
+    private var liveMediaReceived = false
     private val sequence = AtomicLong(0L)
     private val transferLock = Any()
+    private val playbackClockLock = Any()
     private var commandSender: ((ByteArray) -> Boolean)? = null
     private var serviceActions: ControllerServiceActions? = null
     private var capabilities = ServerCapabilities()
-    private var capabilityDecisionReady = false
+    private enum class CapabilityPhase { PENDING, LEGACY, NEGOTIATED }
+    private var capabilityPhase = CapabilityPhase.PENDING
+    private val capabilityDecisionReady get() = capabilityPhase != CapabilityPhase.PENDING
+    private var liveTrackLink = -1L
+    private fun currentLink(link: Long) = _connection.value.let {
+        it.connected && it.characteristicReady && it.generation == link
+    }
     private var capabilityTimeout: Job? = null
+    private var capabilitySentAt = 0L
     private var currentWordFence = CurrentWordOrderingFence()
     private var trackInfoTransfer: JsonChunkTransfer? = null
     private var lyricWindowTransfer: LyricWindowTransfer? = null
@@ -107,14 +125,16 @@ class ControllerRepository(
     private val fullLyricsBinaryFallbackKeys = HashSet<String>()
     private var secondaryTransfer: SecondaryTransfer? = null
     private var secondaryRequestInFlightMode: String? = null
+    private var secondaryRequestSeq: String? = null
     private var secondaryTransferTimeout: Job? = null
     private val pendingSecondaryModes = ArrayDeque<String>()
-    private val completedSecondaryKeys = HashSet<String>()
-    private val requestedSecondaryKeys = HashSet<String>()
+    private val selectedLyricMode = MutableStateFlow<LyricDisplayMode?>(null)
+    @Volatile private var initialSettingsLoaded = false
     private val secondaryRetryCounts = HashMap<String, Int>()
     private var artworkTransfer: ArtworkTransfer? = null
     private var artworkRequestTimeout: Job? = null
     private var artworkTransferTimeout: Job? = null
+    private var enhancementJob: Job? = null
     private var hqArtworkPrefetchJob: Job? = null
     private val artworkRequestRetryCounts = HashMap<String, Int>()
     private val artworkRetryCounts = HashMap<String, Int>()
@@ -125,8 +145,15 @@ class ControllerRepository(
     private var volumeSyncAttempts = 0
     private val requestedArtwork = HashSet<String>()
     private val artworkRestoreEpoch = AtomicLong(0L)
-    private var lastSnapshotSaveAtMs = 0L
+    private var artworkTrackEpoch = 0L
+    private val artworkTickets = mutableMapOf<ArtworkQuality, Long>()
     private var logListener: ((String) -> Unit)? = null
+
+    // A heartbeat is sampled by the watchdog. Publishing every packet as
+    // ConnectionState wakes every UI and media observer for no visible change.
+    @Volatile
+    internal var lastNotifyElapsedMs = 0L
+        private set
 
     private val _connection = MutableStateFlow(ConnectionState())
     val connection: StateFlow<ConnectionState> = _connection.asStateFlow()
@@ -158,14 +185,39 @@ class ControllerRepository(
     init {
         scope.launch {
             preferences.settings.collectLatest { value ->
-                if (_settings.value != value) _settings.value = value
+                _settings.update {
+                    selectedLyricMode.value?.let { mode -> value.copy(lyricDisplayMode = mode) } ?: value
+                }
+                if (!initialSettingsLoaded) {
+                    initialSettingsLoaded = true
+                    mediaScope.launch { reconcileSecondaryDemand() }
+                }
             }
         }
+        // Persist in selection order, conflating rapid taps. A delayed DataStore
+        // emission must not flip the selector back or request a hidden language.
         scope.launch {
+            selectedLyricMode.filterNotNull().collect { mode ->
+                try {
+                    preferences.setLyricDisplayMode(mode)
+                } catch (_: java.io.IOException) {
+                    reportIssue("歌词显示模式未能保存")
+                }
+            }
+        }
+        mediaScope.launch { persistSnapshots() }
+        mediaScope.launch {
             snapshotStore.load()?.let { snapshot ->
-                _playback.value = snapshot.playback
+                // The read suspends on disk. A live update (including a
+                // no-track message) takes precedence over a late restore.
+                if (liveMediaReceived) return@launch
+                val volume = _playback.value
+                _playback.value = snapshot.playback.copy(
+                    volumeCurrent = volume.volumeCurrent, volumeMax = volume.volumeMax
+                )
                 _lyrics.value = LyricsState(
                     trackId = snapshot.playback.trackId,
+                    generation = snapshot.playback.generation,
                     currentText = snapshot.lines.firstOrNull()?.text.orEmpty(),
                     windowLines = snapshot.lines,
                     loadingStage = LyricLoadingStage.WINDOW_READY
@@ -192,6 +244,20 @@ class ControllerRepository(
         serviceActions = actions
     }
 
+    // Link changes run on the transport thread. Stop immediately, even if the
+    // media reducer is busy. Only a playback packet from this link may rearm it.
+    private inline fun transitionLink(nextState: (ConnectionState) -> ConnectionState): ConnectionState =
+        synchronized(playbackClockLock) {
+            val previous = _connection.value
+            val next = nextState(previous)
+            if (!next.connected || previous.generation != next.generation) {
+                val now = SystemClock.elapsedRealtime()
+                _playback.update { it.freezeAt(now) }
+            }
+            _connection.value = next
+            next
+        }
+
     fun updateConnectionPhase(
         phase: ConnectionPhase,
         deviceName: String = _connection.value.deviceName,
@@ -201,65 +267,82 @@ class ControllerRepository(
         if (phase == ConnectionPhase.DISCONNECTED) {
             historyCoordinator.invalidate("Sony 已断开连接")
         }
-        val previous = _connection.value
-        if (previous.phase != phase) logStore.appendImportant("[Connection] ${previous.phase} -> $phase reason=$reason")
-        val health = when (phase) {
-            ConnectionPhase.CONNECTED -> ConnectionHealth.HEALTHY
-            ConnectionPhase.DISCONNECTED -> ConnectionHealth.DISCONNECTED
-            else -> if (previous.health == ConnectionHealth.STALE) {
-                ConnectionHealth.STALE
-            } else {
-                ConnectionHealth.SUSPECT
+        val oldPhase = _connection.value.phase
+        if (oldPhase != phase) logStore.appendImportant("[Connection] $oldPhase -> $phase reason=$reason")
+        val next = transitionLink { previous ->
+            val health = when (phase) {
+                ConnectionPhase.CONNECTED -> ConnectionHealth.HEALTHY
+                ConnectionPhase.DISCONNECTED -> ConnectionHealth.DISCONNECTED
+                else -> if (previous.health == ConnectionHealth.STALE) {
+                    ConnectionHealth.STALE
+                } else {
+                    ConnectionHealth.SUSPECT
+                }
             }
+            previous.copy(
+                phase = phase,
+                health = health,
+                deviceName = deviceName.ifBlank { "Sony PlayerAgent" },
+                deviceAddress = address,
+                characteristicReady = phase == ConnectionPhase.CONNECTED,
+                lastReconnectReason = reason.ifBlank { previous.lastReconnectReason }
+            )
         }
-        _connection.value = previous.copy(
-            phase = phase,
-            health = health,
-            deviceName = deviceName.ifBlank { "Sony PlayerAgent" },
-            deviceAddress = address,
-            characteristicReady = phase == ConnectionPhase.CONNECTED,
-            lastReconnectReason = reason.ifBlank { previous.lastReconnectReason }
-        )
         if (phase == ConnectionPhase.DISCONNECTED) {
-            capabilities = ServerCapabilities()
-            capabilityDecisionReady = false
-            capabilityTimeout?.cancel()
+            val link = next.generation
+            mediaScope.launch {
+                if (_connection.value.generation == link) {
+                    enhancementJob?.cancel()
+                    capabilityTimeout?.cancel()
+                    resetSecondary()
+                    capabilityPhase = CapabilityPhase.PENDING
+                    capabilities = ServerCapabilities()
+                }
+            }
         }
     }
 
     fun onTransportReady(deviceName: String, address: String, mtu: Int) {
         historyCoordinator.invalidate("连接已更新")
-        val nextGeneration = _connection.value.generation + 1L
-        _connection.value = _connection.value.copy(
-            phase = ConnectionPhase.CONNECTED,
-            health = ConnectionHealth.HEALTHY,
-            deviceName = deviceName,
-            deviceAddress = address,
-            mtu = mtu,
-            characteristicReady = true,
-            generation = nextGeneration,
-            reconnectAttempt = 0,
-            lastNotifyElapsedMs = SystemClock.elapsedRealtime()
-        )
-        capabilities = ServerCapabilities()
-        capabilityDecisionReady = false
-        resetTransfers("new connection")
-        currentWordFence = CurrentWordOrderingFence()
-        sendCapabilities()
-        scope.launch {
+        lastNotifyElapsedMs = SystemClock.elapsedRealtime()
+        val nextGeneration = transitionLink { previous ->
+            previous.copy(
+                phase = ConnectionPhase.CONNECTED,
+                health = ConnectionHealth.HEALTHY,
+                deviceName = deviceName,
+                deviceAddress = address,
+                mtu = mtu,
+                characteristicReady = true,
+                generation = previous.generation + 1L,
+                serverProtocolVersion = 1,
+                serverSupportsV2 = false,
+                reconnectAttempt = 0
+            )
+        }.generation
+        mediaScope.launch {
+            if (!currentLink(nextGeneration)) return@launch
+            capabilities = ServerCapabilities()
+            capabilityPhase = CapabilityPhase.PENDING
+            resetTransfers("new connection")
+            currentWordFence = CurrentWordOrderingFence()
+            sendCapabilities(nextGeneration)
             delay(80L)
+            if (!currentLink(nextGeneration)) return@launch
             sendCommand("GET_PLAYBACK_STATE")
             delay(80L)
+            if (!currentLink(nextGeneration)) return@launch
             requestVolume()
         }
     }
 
-    fun markNotifyActivity() {
-        _connection.update {
-            it.copy(
-                health = ConnectionHealth.HEALTHY,
-                lastNotifyElapsedMs = SystemClock.elapsedRealtime()
-            )
+    private fun markNotifyActivity(link: Long) {
+        val state = _connection.value
+        if (!state.connected || state.generation != link) return
+        lastNotifyElapsedMs = SystemClock.elapsedRealtime()
+        if (state.health != ConnectionHealth.HEALTHY) {
+            _connection.update {
+                if (it.connected && it.generation == link) it.copy(health = ConnectionHealth.HEALTHY) else it
+            }
         }
     }
 
@@ -291,25 +374,36 @@ class ControllerRepository(
 
     fun onWriteResult(success: Boolean, payload: ByteArray) {
         if (!success) {
-            val command = runCatching {
-                JSONObject(String(payload, Charsets.UTF_8)).optString("cmd")
-            }.getOrDefault("unknown")
-            val requestId = runCatching {
-                JSONObject(String(payload, Charsets.UTF_8)).optString("requestId")
-            }.getOrDefault("")
+            val frame = runCatching { JSONObject(String(payload, Charsets.UTF_8)) }.getOrNull()
+            val command = frame?.optString("cmd") ?: "unknown"
+            val requestId = frame?.optString("requestId").orEmpty()
+            if (command == "GET_LYRIC_SECONDARY") {
+                val seq = frame?.optString("seq")
+                mediaScope.launch {
+                    val mode = secondaryRequestInFlightMode
+                    if (mode != null && seq != null && seq == secondaryRequestSeq) {
+                        abortSecondary(mode, "write failed")
+                    }
+                }
+            }
             if (requestId.isNotBlank()) historyCoordinator.onWriteFailed(requestId)
             reportIssue("命令写入失败：$command")
         }
     }
 
-    fun handleNotification(value: ByteArray) {
-        markNotifyActivity()
-        val snapshot = value.copyOf()
+    fun handleNotification(value: ByteArray) = handleOwnedNotification(value.copyOf())
+
+    /** Internal transport boundary. Caller must relinquish this snapshot. */
+    internal fun handleOwnedNotification(snapshot: ByteArray) {
+        val link = _connection.value.generation
+        markNotifyActivity(link)
         val historyEpoch = historyCoordinator.currentEpoch
-        mediaScope.launch { handleNotificationOnMedia(snapshot, historyEpoch) }
+        mediaScope.launch {
+            if (currentLink(link)) handleNotificationOnMedia(snapshot, historyEpoch, link)
+        }
     }
 
-    private fun handleNotificationOnMedia(value: ByteArray, historyEpoch: Long) {
+    private fun handleNotificationOnMedia(value: ByteArray, historyEpoch: Long, link: Long) {
         when (value.firstOrNull()?.toInt()?.and(0xff)) {
             ControllerProtocolCodec.ALBUM_ART_MAGIC -> handleArtworkBinaryChunk(value)
             ControllerProtocolCodec.FULL_LYRICS_MAGIC -> handleLyricsBinaryChunk(value)
@@ -320,7 +414,7 @@ class ControllerRepository(
                     reportIssue("状态消息解析失败")
                     return
                 }
-                handleJson(objectValue, historyEpoch)
+                if (currentLink(link)) handleJson(objectValue, historyEpoch, link)
             }
         }
     }
@@ -515,15 +609,49 @@ class ControllerRepository(
         mediaScope.launch { enqueueSecondaryOnMedia(mode) }
     }
 
-    private fun enqueueSecondaryOnMedia(mode: String) {
-        val trackId = _playback.value.trackId
-        if (trackId.isBlank() || !_lyrics.value.isFinal || mode !in SECONDARY_MODES) return
-        val key = secondaryKey(trackId, mode)
-        if (key in completedSecondaryKeys || key in requestedSecondaryKeys ||
-            pendingSecondaryModes.contains(mode) || secondaryTransfer?.mode == mode
+    fun retrySecondary(mode: String, displayed: SecondaryProgress) {
+        mediaScope.launch {
+            // Each failed attempt owns a distinct token. A double tap, an old
+            // screen or an A-B-A track switch cannot retry a different attempt.
+            if (displayed.phase != SecondaryPhase.FAILED ||
+                _lyrics.value.secondaryProgress[mode] !== displayed ||
+                !_settings.value.lyricDisplayMode.includes(mode) || !currentLink(liveTrackLink)
+            ) return@launch
+            secondaryRetryCounts.remove(mode)
+            enqueueSecondaryOnMedia(mode, manual = true)
+        }
+    }
+
+    private fun setSecondaryProgress(mode: String, progress: SecondaryProgress?) {
+        _lyrics.update { state ->
+            if (state.secondaryProgress[mode] == progress) state else state.copy(
+                secondaryProgress = if (progress == null) state.secondaryProgress - mode
+                    else state.secondaryProgress + (mode to progress)
+            )
+        }
+    }
+
+    private fun reconcileSecondaryDemand() {
+        val mode = _settings.value.lyricDisplayMode
+        if (!initialSettingsLoaded && selectedLyricMode.value == null) return
+        for (key in SECONDARY_MODES) {
+            if (!mode.includes(key) && pendingSecondaryModes.remove(key)) {
+                secondaryRetryCounts.remove(key)
+                setSecondaryProgress(key, null)
+            }
+        }
+        for (key in SECONDARY_MODES) if (mode.includes(key)) enqueueSecondaryOnMedia(key)
+    }
+
+    private fun enqueueSecondaryOnMedia(mode: String, manual: Boolean = false) {
+        val state = _lyrics.value
+        if (!currentLink(liveTrackLink) || state.trackId.isBlank() || !state.isFinal ||
+            state.trackId != _playback.value.trackId || mode !in SECONDARY_MODES
         ) return
-        requestedSecondaryKeys += key
+        val current = state.secondaryProgress[mode]
+        if (current != null && !(manual && current.phase == SecondaryPhase.FAILED)) return
         pendingSecondaryModes += mode
+        setSecondaryProgress(mode, SecondaryProgress(SecondaryPhase.QUEUED))
         requestNextSecondaryOnMedia()
     }
 
@@ -550,6 +678,7 @@ class ControllerRepository(
             return
         }
         requestedArtwork += requestKey
+        artworkTickets[quality] = (artworkTickets[quality] ?: 0L) + 1
         _artwork.update {
             it.copy(
                 artworkId = id,
@@ -608,7 +737,7 @@ class ControllerRepository(
         mediaScope.launch { requestRemoteText("DUMP_MEDIA_FIELDS", "dump") }
     }
 
-    fun syncHistory() = historyCoordinator.sync()
+    fun syncHistory(previewFirst: Boolean = false) = historyCoordinator.sync(previewFirst)
 
     fun loadMoreHistory() = historyCoordinator.loadMore()
 
@@ -618,8 +747,13 @@ class ControllerRepository(
 
     fun clearArtworkCache() {
         val id = _playback.value.trackId
-        scope.launch {
+        mediaScope.launch {
+            if (_playback.value.trackId != id) return@launch
+            artworkRestoreEpoch.incrementAndGet()
+            enhancementJob?.cancel()
+            val epoch = ++artworkTrackEpoch
             if (id.isNotBlank()) artworkCache.remove(id)
+            if (artworkTrackEpoch != epoch || _playback.value.trackId != id) return@launch
             _artwork.update {
                 it.copy(
                     bitmap = null,
@@ -654,9 +788,9 @@ class ControllerRepository(
     }
 
     fun updateLyricMode(value: LyricDisplayMode) {
-        scope.launch { preferences.setLyricDisplayMode(value) }
-        if (value.showsTranslation) requestSecondary("translation")
-        if (value.showsRomanization) requestSecondary("romanization")
+        selectedLyricMode.value = value
+        _settings.update { it.copy(lyricDisplayMode = value) }
+        mediaScope.launch { reconcileSecondaryDemand() }
     }
 
     fun updateArtworkSize(value: Int) {
@@ -664,15 +798,12 @@ class ControllerRepository(
     }
 
     fun updateArtworkEnhancement(value: Boolean) {
+        if (!value) mediaScope.launch { enhancementJob?.cancel() }
         scope.launch { preferences.setArtworkEnhancementEnabled(value) }
     }
 
-    fun displayedPositionMs(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
-        val state = _playback.value
-        if (!state.isPlaying || state.receivedAtElapsedMs <= 0L) return state.positionMs
-        return (state.positionMs + nowElapsedMs - state.receivedAtElapsedMs)
-            .coerceIn(0L, state.durationMs.coerceAtLeast(0L))
-    }
+    fun displayedPositionMs(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long =
+        _playback.value.displayedPositionMs(nowElapsedMs)
 
     fun trimMemory(level: Int) = artworkCache.trimMemory(level)
 
@@ -693,8 +824,7 @@ class ControllerRepository(
         mediaDispatcher.close()
     }
 
-    private fun sendCapabilities() {
-        capabilityDecisionReady = false
+    private fun sendCapabilities(link: Long) {
         val extra = JSONObject()
             .put("protocolVersion", 2)
             .put("albumArtBinary", true)
@@ -702,22 +832,18 @@ class ControllerRepository(
             .put("lyricWindow", true)
             .put("ping", true)
             .put("transferRetry", true)
-        sendCommand("CLIENT_CAPABILITIES", extra)
+        val startedAt = SystemClock.elapsedRealtime()
+        capabilitySentAt = startedAt
+        val sent = sendCommand("CLIENT_CAPABILITIES", extra)
+        logStore.append("[Protocol] link=$link phase=PENDING sent=$sent")
         capabilityTimeout?.cancel()
-        capabilityTimeout = scope.launch {
-            delay(CapabilityPolicy.ACK_TIMEOUT_MS)
-            mediaScope.launch {
-                val fallback = CapabilityPolicy.fallbackIfUnacknowledged(capabilities)
-                if (fallback != capabilities) {
-                    capabilities = fallback
-                    capabilityDecisionReady = true
-                    _connection.update {
-                        it.copy(serverProtocolVersion = 1, serverSupportsV2 = false)
-                    }
-                    logStore.append("[Protocol] capability ACK timeout, legacy fallback")
-                    requestCurrentMediaPayloadsOnMedia()
-                }
-            }
+        capabilityTimeout = mediaScope.launch {
+            delay(CapabilityPolicy.remainingTimeoutMs(SystemClock.elapsedRealtime() - startedAt))
+            if (!currentLink(link) || capabilityDecisionReady) return@launch
+            capabilities = CapabilityPolicy.fallbackIfUnacknowledged(capabilities)
+            capabilityPhase = CapabilityPhase.LEGACY
+            logStore.append("[Protocol] link=$link phase=LEGACY capability ACK timeout")
+            if (liveTrackLink == link) requestCurrentMediaPayloadsOnMedia()
         }
     }
 
@@ -727,6 +853,7 @@ class ControllerRepository(
             .put("cmd", command)
             .put("seq", sequence.incrementAndGet().toString())
             .put("time", System.currentTimeMillis())
+        if (command == "GET_LYRIC_SECONDARY") secondaryRequestSeq = value.getString("seq")
         extra.keys().forEach { key -> value.put(key, extra.opt(key)) }
         val bytes = value.toString().toByteArray(Charsets.UTF_8)
         val sent = sender(bytes)
@@ -734,11 +861,11 @@ class ControllerRepository(
         return sent
     }
 
-    private fun handleJson(value: JSONObject, historyEpoch: Long) {
+    private fun handleJson(value: JSONObject, historyEpoch: Long, link: Long) {
         when (val type = value.optString("type")) {
-            "clientCapabilitiesAck" -> handleCapabilities(value)
+            "clientCapabilitiesAck" -> handleCapabilities(value, link)
             "pong" -> markHealth(ConnectionHealth.HEALTHY)
-            "playbackState" -> handlePlayback(value)
+            "playbackState" -> handlePlayback(value, link)
             "trackInfo" -> applyTrackInfo(value)
             "trackInfoStart" -> {
                 trackInfoTransfer = JsonChunkTransfer(
@@ -791,7 +918,8 @@ class ControllerRepository(
         }
     }
 
-    private fun handleCapabilities(value: JSONObject) {
+    private fun handleCapabilities(value: JSONObject, link: Long) {
+        if (!currentLink(link)) return
         capabilities = ServerCapabilities(
             negotiated = true,
             protocolVersion = value.optInt("protocolVersion", 1),
@@ -801,16 +929,22 @@ class ControllerRepository(
             ping = value.optBoolean("ping"),
             transferRetry = value.optBoolean("transferRetry")
         )
-        capabilityDecisionReady = true
+        val firstAck = capabilityPhase != CapabilityPhase.NEGOTIATED
+        capabilityPhase = CapabilityPhase.NEGOTIATED
         capabilityTimeout?.cancel()
         _connection.update {
+            if (!it.connected || it.generation != link) return@update it
             it.copy(
                 serverProtocolVersion = capabilities.protocolVersion,
                 serverSupportsV2 = capabilities.protocolVersion >= 2
             )
         }
-        requestCurrentMediaPayloadsOnMedia()
-        logStore.append("[Protocol] V2 capability negotiated")
+        if (firstAck && liveTrackLink == _connection.value.generation && activeFullLyricsRequest == null) {
+            requestCurrentMediaPayloadsOnMedia()
+        } else if (firstAck && liveTrackLink == _connection.value.generation) {
+            requestLyricWindowOnMedia(force = false)
+        }
+        logStore.append("[Protocol] link=$link phase=NEGOTIATED ackDelayMs=${SystemClock.elapsedRealtime() - capabilitySentAt}")
     }
 
     private fun requestCurrentMediaPayloadsOnMedia() {
@@ -823,17 +957,20 @@ class ControllerRepository(
         }
     }
 
-    private fun handlePlayback(value: JSONObject) {
-        val previous = _playback.value
-        val trackId = previous.trackId
-        val state = previous.copy(
-            isPlaying = value.optBoolean("playing"),
-            positionMs = value.optLong("position").coerceAtLeast(0L),
-            durationMs = value.optLong("duration").coerceAtLeast(0L),
-            receivedAtElapsedMs = SystemClock.elapsedRealtime(),
-            restoredSnapshot = false
-        )
-        _playback.value = state
+    private fun handlePlayback(value: JSONObject, link: Long) {
+        val trackId = synchronized(playbackClockLock) {
+            if (!currentLink(link)) return
+            liveMediaReceived = true
+            val previous = _playback.value
+            _playback.value = previous.copy(
+                isPlaying = value.optBoolean("playing"),
+                positionMs = value.optLong("position").coerceAtLeast(0L),
+                durationMs = value.optLong("duration").coerceAtLeast(0L),
+                receivedAtElapsedMs = SystemClock.elapsedRealtime(),
+                restoredSnapshot = false
+            )
+            previous.trackId
+        }
         val lyricText = value.optString("lyric")
         if (lyricText.isNotBlank()) {
             val previousLyricText = _lyrics.value.currentText
@@ -873,16 +1010,24 @@ class ControllerRepository(
     }
 
     private fun applyTrackInfo(value: JSONObject) {
+        liveMediaReceived = true
         val trackId = value.optString("trackId")
         if (trackId.isBlank()) {
+            artworkTrackEpoch++
             _playback.value = PlaybackState()
             _lyrics.value = LyricsState()
             _artwork.value = ArtworkState()
-            scope.launch { snapshotStore.clear() }
+            liveTrackLink = -1L
+            snapshotClearPending = true
+            snapshotSignals.trySend(Unit)
             resetTransfers("no active track")
             return
         }
+        val link = _connection.value.generation
         val old = _playback.value
+        if (old.trackId != trackId) artworkTrackEpoch++
+        val firstLiveTrack = liveTrackLink != link
+        liveTrackLink = link
         val incomingGeneration = value.optLong("generation")
         val changed = MediaIdentityPolicy.isNewMedia(
             currentTrackId = old.trackId,
@@ -890,24 +1035,28 @@ class ControllerRepository(
             incomingTrackId = trackId,
             incomingGeneration = incomingGeneration
         )
-        _playback.value = old.copy(
-            trackId = trackId,
-            generation = incomingGeneration.takeIf { it > 0L } ?: old.generation,
-            title = value.optString("title").ifBlank { "-" },
-            artist = value.optString("artist").ifBlank { "-" },
-            album = value.optString("album").ifBlank { "-" },
-            restoredSnapshot = false
-        )
+        // Metadata can finish after a transport transition. Merge into the
+        // current state so a stale copy cannot put the clock back into play.
+        _playback.update { current ->
+            current.copy(
+                trackId = trackId,
+                generation = incomingGeneration.takeIf { it > 0L } ?: current.generation,
+                title = value.optString("title").ifBlank { "-" },
+                artist = value.optString("artist").ifBlank { "-" },
+                album = value.optString("album").ifBlank { "-" },
+                restoredSnapshot = false
+            )
+        }
         _artwork.update {
             if (it.artworkId == trackId) it.copy(restoredSnapshot = false) else it
         }
-        if (changed) {
+        if (changed || firstLiveTrack) {
             resetMediaForTrack(trackId)
             restoreCachedArtwork(trackId, restored = false)
             scope.launch {
                 delay(40L)
                 mediaScope.launch {
-                    if (capabilityDecisionReady) requestCurrentMediaPayloadsOnMedia()
+                    if (currentLink(link) && capabilityDecisionReady && _playback.value.trackId == trackId) requestCurrentMediaPayloadsOnMedia()
                 }
             }
         } else if (_artwork.value.artworkId != trackId || _artwork.value.bitmap == null) {
@@ -986,7 +1135,6 @@ class ControllerRepository(
 
     private fun finishLyricWindow(value: JSONObject) {
         val transfer = lyricWindowTransfer ?: return
-        lyricWindowTransfer = null
         if (!transfer.matches(value, _playback.value.trackId) ||
             value.optLong("generation") != transfer.generation ||
             !MediaIdentityPolicy.generationMatches(
@@ -997,6 +1145,7 @@ class ControllerRepository(
         ) {
             return
         }
+        lyricWindowTransfer = null
         publishLyricWindow(transfer.lines.values.sortedBy(LyricLine::index))
     }
 
@@ -1022,11 +1171,13 @@ class ControllerRepository(
     private fun startLegacyLyrics(value: JSONObject) {
         val trackId = value.optString("trackId")
         val count = value.optInt("count")
-        if (trackId != _playback.value.trackId || count !in 1..MAX_FULL_LYRIC_LINES) return
+        if (trackId != _playback.value.trackId || count !in 1..MAX_FULL_LYRIC_LINES ||
+            !MediaIdentityPolicy.generationMatches(_playback.value.generation, value.optLong("generation"))
+        ) return
         fullLyricsRequestStartTimeout?.cancel()
         fullLyricsRequestStartTimeout = null
         binaryLyricsTransfer = null
-        legacyLyricsTransfer = LegacyLyricsTransfer(trackId, count)
+        legacyLyricsTransfer = LegacyLyricsTransfer(trackId, count, _playback.value.generation)
         lastLegacyPartialPublishAtMs = 0L
         scheduleFullLyricsTransferTimeout(trackId, transferId = "legacy")
         _lyrics.update {
@@ -1043,57 +1194,35 @@ class ControllerRepository(
 
     private fun appendLegacyLyrics(value: JSONObject) {
         val transfer = legacyLyricsTransfer ?: return
-        if (value.optString("trackId") != transfer.trackId ||
-            transfer.trackId != _playback.value.trackId
-        ) {
-            return
+        if (!transfer.matches(value, _playback.value)) return
+        val line = ControllerProtocolCodec.decodeLyricLine(value) ?: return
+        if (!transfer.accept(line)) return
+        val received = transfer.received
+        if (received == 1 || received == transfer.expectedCount || received % 10 == 0) {
+            _lyrics.update { it.copy(receivedChunks = received, expectedChunks = transfer.expectedCount) }
         }
-        ControllerProtocolCodec.decodeLyricLine(value)?.let {
-            if (it.index in 0 until transfer.expectedCount) {
-                transfer.lines[it.index] = it
-                if (it.index == 0 ||
-                    it.index == transfer.expectedCount - 1 ||
-                    it.index % 10 == 0
-                ) {
-                    _lyrics.update { state ->
-                        state.copy(
-                            receivedChunks = transfer.lines.size,
-                            expectedChunks = transfer.expectedCount
-                        )
-                    }
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (transfer.lines.size >= 3 &&
-                    now - lastLegacyPartialPublishAtMs >= PARTIAL_LYRICS_PUBLISH_MS
-                ) {
-                    lastLegacyPartialPublishAtMs = now
-                    publishPartialLyrics(transfer.lines.values.sortedBy(LyricLine::index))
-                }
-            }
+        val now = SystemClock.elapsedRealtime()
+        if (received >= 3 && !_lyrics.value.isFinal &&
+            now - lastLegacyPartialPublishAtMs >= PARTIAL_LYRICS_PUBLISH_MS
+        ) {
+            lastLegacyPartialPublishAtMs = now
+            publishPartialLyrics(transfer.snapshot())
         }
     }
 
     private fun finishLegacyLyrics(value: JSONObject) {
         val transfer = legacyLyricsTransfer ?: return
+        if (!transfer.matches(value, _playback.value)) return
         legacyLyricsTransfer = null
-        if (value.optString("trackId") != transfer.trackId ||
-            transfer.trackId != _playback.value.trackId
-        ) {
-            return
-        }
-        if (transfer.lines.size != transfer.expectedCount) {
+        if (transfer.received != transfer.expectedCount) {
             logStore.append(
                 "[Lyrics] legacy incomplete trackId=${transfer.trackId} " +
-                    "received=${transfer.lines.size}/${transfer.expectedCount}"
+                    "received=${transfer.received}/${transfer.expectedCount}"
             )
             retryLegacyLyrics("legacy incomplete")
             return
         }
-        completeFullLyricsTransfer(
-            transfer.trackId,
-            transfer.lines.values.sortedBy(LyricLine::index),
-            "legacy"
-        )
+        completeFullLyricsTransfer(transfer.trackId, transfer.snapshot(), "legacy")
     }
 
     private fun startBinaryLyrics(value: JSONObject) {
@@ -1368,7 +1497,10 @@ class ControllerRepository(
         legacyLyricsTransfer = null
         binaryLyricsTransfer = null
         legacyLyricsRetryCount = 0
-        val sorted = lines.sortedBy(LyricLine::index)
+        // A fresh full document owns its own secondary results, even on a
+        // forced reload of the same track and generation.
+        resetSecondary()
+        val sorted = LyricsPublicationPolicy.inDocumentOrder(lines)
         completedFullLyricsKeys += lyricsKey(trackId, _playback.value.generation)
         qrcWaitRetryCounts.remove(lyricsKey(trackId, _playback.value.generation))
         _lyrics.update {
@@ -1383,9 +1515,7 @@ class ControllerRepository(
             )
         }
         logStore.append("[Lyrics] full published trackId=$trackId lines=${sorted.size} format=$format")
-        val mode = _settings.value.lyricDisplayMode
-        if (mode.showsTranslation) enqueueSecondaryOnMedia("translation")
-        if (mode.showsRomanization) enqueueSecondaryOnMedia("romanization")
+        reconcileSecondaryDemand()
         saveSnapshotDebounced()
     }
 
@@ -1500,7 +1630,39 @@ class ControllerRepository(
         }
     }
 
-    private fun secondaryKey(trackId: String, mode: String) = "$trackId|$mode"
+    private fun resetSecondary() {
+        secondaryTransferTimeout?.cancel()
+        secondaryTransferTimeout = null
+        secondaryTransfer = null
+        secondaryRequestInFlightMode = null
+        secondaryRequestSeq = null
+        pendingSecondaryModes.clear()
+        secondaryRetryCounts.clear()
+        _lyrics.update {
+            if (it.secondaryProgress.isEmpty() && it.secondaryDisplay.isEmpty()) it
+            else it.copy(secondaryProgress = emptyMap(), secondaryDisplay = emptyMap())
+        }
+    }
+
+    private var secondaryDeadline = com.example.controllerapp.media.SecondaryDeadline(0L)
+    private val seenSecondaryIds = linkedSetOf<String>()
+
+    private fun abortSecondary(mode: String, reason: String) {
+        secondaryTransferTimeout?.cancel()
+        secondaryTransfer = null
+        secondaryRequestInFlightMode = null
+        retrySecondaryOnMedia(mode, reason)
+    }
+
+    internal fun consumeSecondaryDisplay(state: LyricsState, mode: String) {
+        val sample = state.secondaryDisplay[mode] ?: return
+        val current = _lyrics.value
+        if (!state.isFinal || current.trackId != state.trackId ||
+            current.secondaryDisplay[mode] !== sample || !sample.consume()
+        ) return
+        val elapsed = SystemClock.elapsedRealtime() - sample.requestedAt
+        logStore.append("[Lyrics] secondary ui transfer=${sample.transfer} mode=$mode requestToUiMs=$elapsed")
+    }
 
     private fun startSecondary(value: JSONObject) {
         val trackId = value.optString("trackId")
@@ -1509,8 +1671,15 @@ class ControllerRepository(
         val expectedItems = value.optInt("itemCount")
         if (trackId != _playback.value.trackId || !_lyrics.value.isFinal ||
             transferId.isBlank() || mode !in SECONDARY_MODES || expectedItems <= 0 ||
-            (secondaryRequestInFlightMode != null && secondaryRequestInFlightMode != mode)
+            secondaryRequestInFlightMode != mode || secondaryTransfer != null ||
+            transferId in seenSecondaryIds
         ) return
+        seenSecondaryIds += transferId
+        if (seenSecondaryIds.size > 64) seenSecondaryIds.remove(seenSecondaryIds.first())
+        if (expectedItems > _lyrics.value.fullLines.size ||
+            (value.has("lineCount") && value.optInt("lineCount") != _lyrics.value.fullLines.size) ||
+            !secondaryDeadline.progress(SystemClock.elapsedRealtime())
+        ) return abortSecondary(mode, "invalid or expired start")
         secondaryTransferTimeout?.cancel()
         secondaryRequestInFlightMode = null
         secondaryTransfer = SecondaryTransfer(
@@ -1519,9 +1688,11 @@ class ControllerRepository(
             mode = mode,
             expectedItems = expectedItems
         )
+        setSecondaryProgress(mode, SecondaryProgress(SecondaryPhase.RECEIVING, total = expectedItems))
         scheduleSecondaryTimeout(trackId, mode, transferId)
         logStore.append(
-            "[Lyrics] secondary start trackId=$trackId mode=$mode items=$expectedItems"
+            "[Lyrics] secondary start transfer=$transferId mode=$mode items=$expectedItems " +
+                "firstMs=${SystemClock.elapsedRealtime() - secondaryDeadline.startedAt}"
         )
     }
 
@@ -1531,52 +1702,66 @@ class ControllerRepository(
         val line = value.optInt("lineIndex", -1)
         val part = value.optInt("partIndex", -1)
         val count = value.optInt("partCount", -1)
-        if (line < 0 || part < 0 || count <= 0) return
+        val text = value.opt("text") as? String
+        if (line !in _lyrics.value.fullLines.indices || part !in 0 until count || text == null ||
+            (line !in transfer.parts && transfer.parts.size >= transfer.expectedItems)
+        ) return abortSecondary(transfer.mode, "invalid part")
         val lineParts = transfer.parts.getOrPut(line) { SecondaryLineParts(count) }
-        if (lineParts.expectedCount == count) {
-            lineParts.parts[part] = value.optString("text")
+        val previous = lineParts.parts[part]
+        if (lineParts.expectedCount != count || previous != null && previous != text) {
+            return abortSecondary(transfer.mode, "conflicting part")
+        }
+        if (previous != null) return
+        if (!secondaryDeadline.progress(SystemClock.elapsedRealtime())) {
+            return abortSecondary(transfer.mode, "timeout")
+        }
+        lineParts.parts[part] = text
+        if (lineParts.parts.size == count) {
+            val joined = if (count == 1) text else buildString {
+                repeat(count) { append(lineParts.parts.getValue(it)) }
+            }
+            transfer.completed[line] = ControllerProtocolCodec.sanitizeSecondary(joined)
+            val progress = _lyrics.value.secondaryProgress[transfer.mode] ?: return
+            val next = progress.advance(transfer.completed.size)
+            if (next !== progress) setSecondaryProgress(transfer.mode, next)
         }
     }
 
     private fun finishSecondary(value: JSONObject) {
         val transfer = secondaryTransfer ?: return
         if (!transfer.matches(value, _playback.value.trackId)) return
-        val secondary = transfer.parts.mapNotNull { (line, parts) ->
-            if (parts.parts.size != parts.expectedCount) {
-                null
-            } else {
-                line to buildString {
-                    repeat(parts.expectedCount) { append(parts.parts[it].orEmpty()) }
-                }
-            }
-        }.toMap()
+        if (secondaryDeadline.remaining(SystemClock.elapsedRealtime()) == 0L) {
+            return abortSecondary(transfer.mode, "timeout")
+        }
+        val secondary = transfer.completed
         if (secondary.size != transfer.expectedItems) {
-            secondaryTransfer = null
-            secondaryTransferTimeout?.cancel()
-            retrySecondaryOnMedia(transfer.mode, "incomplete ${secondary.size}/${transfer.expectedItems}")
-            return
+            return abortSecondary(transfer.mode, "incomplete ${secondary.size}/${transfer.expectedItems}")
         }
         secondaryTransfer = null
         secondaryTransferTimeout?.cancel()
         secondaryTransferTimeout = null
+        val result = if (secondary.values.any { it != null }) SecondaryPhase.READY else SecondaryPhase.UNAVAILABLE
+        val sample = SecondaryDisplaySample(transfer.transferId, secondaryDeadline.startedAt)
         _lyrics.update { state ->
             state.copy(
+                secondaryProgress = state.secondaryProgress + (transfer.mode to SecondaryProgress(result)),
+                secondaryDisplay = if (result == SecondaryPhase.READY) {
+                    state.secondaryDisplay + (transfer.mode to sample)
+                } else state.secondaryDisplay - transfer.mode,
                 fullLines = state.fullLines.map { line ->
-                    val text = ControllerProtocolCodec.sanitizeSecondary(secondary[line.index])
-                    when (transfer.mode) {
-                        "translation" -> line.copy(translation = text)
-                        "romanization" -> line.copy(romanization = text)
+                    val text = secondary[line.index]
+                    when {
+                        transfer.mode == "translation" && line.translation != text -> line.copy(translation = text)
+                        transfer.mode == "romanization" && line.romanization != text -> line.copy(romanization = text)
                         else -> line
                     }
                 }
             )
         }
-        val key = secondaryKey(transfer.trackId, transfer.mode)
-        completedSecondaryKeys += key
-        requestedSecondaryKeys.remove(key)
-        secondaryRetryCounts.remove(key)
+        val retries = secondaryRetryCounts.remove(transfer.mode) ?: 0
         logStore.append(
-            "[Lyrics] secondary published trackId=${transfer.trackId} " +
+            "[Lyrics] secondary published transfer=${transfer.transferId} retry=$retries " +
+                "requestToPublishMs=${SystemClock.elapsedRealtime() - secondaryDeadline.startedAt} " +
                 "mode=${transfer.mode} items=${secondary.size}"
         )
         saveSnapshotDebounced()
@@ -1585,29 +1770,57 @@ class ControllerRepository(
 
     private fun handleSecondaryUnavailable(value: JSONObject) {
         val trackId = value.optString("trackId", _playback.value.trackId)
-        val mode = value.optString("mode", secondaryTransfer?.mode.orEmpty())
+        val mode = value.optString("mode")
+        if (trackId != _playback.value.trackId || mode != secondaryRequestInFlightMode) return
         secondaryTransfer = null
         secondaryRequestInFlightMode = null
         secondaryTransferTimeout?.cancel()
         secondaryTransferTimeout = null
-        if (trackId.isNotBlank() && mode in SECONDARY_MODES) {
-            val key = secondaryKey(trackId, mode)
-            completedSecondaryKeys += key
-            requestedSecondaryKeys.remove(key)
+        val reason = value.optString("reason", value.optString("message")).trim()
+        logStore.append("[Lyrics] secondary unavailable trackId=$trackId mode=$mode reason=$reason")
+        // Sony uses the same envelope for missing data, temporary congestion,
+        // and payload errors. Only a definitive absence is a negative result.
+        if (value.optString("type") == "lyricSecondaryUnavailable" &&
+            (reason.isEmpty() || reason == "not available")
+        ) {
+            secondaryRetryCounts.remove(mode)
+            val state = _lyrics.value
+            val clearTranslation = mode == "translation"
+            val hadText = state.fullLines.any {
+                if (clearTranslation) it.translation != null else it.romanization != null
+            }
+            val lines = if (!hadText) state.fullLines else state.fullLines.map {
+                when {
+                    clearTranslation && it.translation != null -> it.copy(translation = null)
+                    !clearTranslation && it.romanization != null -> it.copy(romanization = null)
+                    else -> it
+                }
+            }
+            _lyrics.update {
+                it.copy(fullLines = lines, secondaryDisplay = it.secondaryDisplay - mode,
+                    secondaryProgress = it.secondaryProgress + (mode to SecondaryProgress(SecondaryPhase.UNAVAILABLE)))
+            }
+            if (hadText) saveSnapshotDebounced()
+            requestNextSecondaryOnMedia()
+        } else {
+            retrySecondaryOnMedia(mode, reason, transient = reason in TRANSIENT_SECONDARY_REASONS,
+                retryable = reason in TRANSIENT_SECONDARY_REASONS)
         }
-        logStore.append(
-            "[Lyrics] secondary unavailable trackId=$trackId mode=$mode " +
-                "reason=${value.optString("reason", value.optString("message"))}"
-        )
-        requestNextSecondaryOnMedia()
     }
 
     private fun requestNextSecondaryOnMedia() {
         if (secondaryTransfer != null || secondaryRequestInFlightMode != null) return
         val mode = pendingSecondaryModes.removeFirstOrNull() ?: return
         val trackId = _playback.value.trackId
-        if (trackId.isBlank() || !_lyrics.value.isFinal) return
+        if (trackId.isBlank() || !_lyrics.value.isFinal || !currentLink(liveTrackLink)) {
+            resetSecondary()
+            return
+        }
+        val phase = if (secondaryRetryCounts.containsKey(mode)) SecondaryPhase.RETRYING
+            else SecondaryPhase.REQUESTING
+        setSecondaryProgress(mode, SecondaryProgress(phase))
         secondaryRequestInFlightMode = mode
+        secondaryDeadline = com.example.controllerapp.media.SecondaryDeadline(SystemClock.elapsedRealtime())
         val sent = sendCommand(
             "GET_LYRIC_SECONDARY",
             JSONObject().put("trackId", trackId).put("mode", mode)
@@ -1615,8 +1828,7 @@ class ControllerRepository(
         logStore.append("[Lyrics] secondary request trackId=$trackId mode=$mode sent=$sent")
         if (!sent) {
             secondaryRequestInFlightMode = null
-            requestedSecondaryKeys.remove(secondaryKey(trackId, mode))
-            requestNextSecondaryOnMedia()
+            retrySecondaryOnMedia(mode, "send rejected", transient = true)
             return
         }
         scheduleSecondaryTimeout(trackId, mode, transferId = "")
@@ -1624,38 +1836,59 @@ class ControllerRepository(
 
     private fun scheduleSecondaryTimeout(trackId: String, mode: String, transferId: String) {
         secondaryTransferTimeout?.cancel()
+        val deadline = secondaryDeadline
         secondaryTransferTimeout = mediaScope.launch {
-            delay(
-                if (transferId.isBlank()) SECONDARY_START_TIMEOUT_MS
-                else SECONDARY_TRANSFER_TIMEOUT_MS
-            )
-            if (_playback.value.trackId != trackId) return@launch
-            val stillWaiting = if (transferId.isBlank()) {
-                secondaryRequestInFlightMode == mode
-            } else {
-                secondaryTransfer?.transferId == transferId
+            // Progress only moves idle forward. Reuse this coroutine instead of allocating one per part.
+            while (deadline === secondaryDeadline && _playback.value.trackId == trackId) {
+                val remaining = deadline.remaining(SystemClock.elapsedRealtime())
+                if (remaining > 0L) {
+                    delay(remaining)
+                    continue
+                }
+                val waiting = if (transferId.isBlank()) secondaryRequestInFlightMode == mode
+                    else secondaryTransfer?.transferId == transferId
+                if (waiting) abortSecondary(mode, "timeout")
+                break
             }
-            if (!stillWaiting) return@launch
-            secondaryTransfer = null
-            secondaryRequestInFlightMode = null
-            retrySecondaryOnMedia(mode, "timeout")
         }
     }
 
-    private fun retrySecondaryOnMedia(mode: String, reason: String) {
-        val trackId = _playback.value.trackId
-        val key = secondaryKey(trackId, mode)
-        val retry = secondaryRetryCounts[key] ?: 0
-        if (trackId.isBlank() || retry >= MAX_SECONDARY_RETRIES) {
-            requestedSecondaryKeys.remove(key)
+    private fun retrySecondaryOnMedia(
+        mode: String,
+        reason: String,
+        transient: Boolean = false,
+        retryable: Boolean = true
+    ) {
+        val retry = secondaryRetryCounts[mode] ?: 0
+        val visible = currentLink(liveTrackLink) && _settings.value.lyricDisplayMode.includes(mode)
+        if (!visible || !retryable || retry >= MAX_SECONDARY_RETRIES) {
+            secondaryRetryCounts.remove(mode)
+            setSecondaryProgress(mode, if (visible) SecondaryProgress(SecondaryPhase.FAILED) else null)
             logStore.append("[Lyrics] secondary failed mode=$mode reason=$reason")
             requestNextSecondaryOnMedia()
             return
         }
-        secondaryRetryCounts[key] = retry + 1
-        requestedSecondaryKeys.remove(key)
+        secondaryRetryCounts[mode] = retry + 1
+        val token = SecondaryProgress(SecondaryPhase.RETRYING)
+        setSecondaryProgress(mode, token)
         logStore.append("[Lyrics] secondary retry mode=$mode reason=$reason")
-        enqueueSecondaryOnMedia(mode)
+        if (!transient) {
+            pendingSecondaryModes += mode
+        } else {
+            // Leave the other language free to proceed during a busy response.
+            mediaScope.launch {
+                delay(400L)
+                if (_lyrics.value.secondaryProgress[mode] !== token) return@launch
+                if (!currentLink(liveTrackLink) || !_settings.value.lyricDisplayMode.includes(mode)) {
+                    secondaryRetryCounts.remove(mode)
+                    setSecondaryProgress(mode, null)
+                    return@launch
+                }
+                pendingSecondaryModes += mode
+                requestNextSecondaryOnMedia()
+            }
+        }
+        requestNextSecondaryOnMedia()
     }
 
     private fun handleLyricDiagnostic(value: JSONObject) {
@@ -1867,6 +2100,12 @@ class ControllerRepository(
     }
 
     private fun finishArtworkData(transfer: ArtworkTransfer) {
+        val link = _connection.value.generation
+        val epoch = artworkTrackEpoch
+        val ticket = artworkTickets[transfer.quality]
+        fun current() = currentLink(link) && epoch == artworkTrackEpoch &&
+            ticket == artworkTickets[transfer.quality] &&
+            _playback.value.trackId == transfer.artworkId
         scope.launch(Dispatchers.IO) {
             val data = ControllerProtocolCodec.reassemble(
                 transfer.chunks,
@@ -1881,9 +2120,9 @@ class ControllerRepository(
             }
             if (failure != null) {
                 if (transfer.binary) {
-                    mediaScope.launch { retryArtwork(transfer, emptyList(), true) }
+                    mediaScope.launch { if (current()) retryArtwork(transfer, emptyList(), true) }
                 } else {
-                    mediaScope.launch { handleArtworkFailure(failure) }
+                    mediaScope.launch { if (current()) handleArtworkFailure(failure) }
                 }
                 return@launch
             }
@@ -1891,14 +2130,14 @@ class ControllerRepository(
             if (bitmap == null || ArtworkPlaceholderPolicy.isLikelyPlaceholder(bitmap)) {
                 bitmap?.recycle()
                 mediaScope.launch placeholder@{
-                    if (_playback.value.trackId != transfer.artworkId) return@placeholder
+                    if (!current()) return@placeholder
                     handleArtworkFailure("等待QQ音乐真实封面")
                     val refreshCount =
                         (artworkPlaceholderRefreshCounts[transfer.artworkId] ?: 0) + 1
                     artworkPlaceholderRefreshCounts[transfer.artworkId] = refreshCount
                     if (refreshCount <= MAX_PLACEHOLDER_REFRESHES) {
                         delay(500L * refreshCount)
-                        if (_playback.value.trackId == transfer.artworkId) {
+                        if (current()) {
                             requestArtworkOnMedia(
                                 ArtworkQuality.PREVIEW,
                                 forceRefresh = true
@@ -1921,14 +2160,16 @@ class ControllerRepository(
                 bitmap.recycle()
                 return@launch
             }
-            artworkCache.store(
-                artworkId = transfer.artworkId,
-                quality = transfer.quality,
-                data = data,
-                bitmap = bitmap,
-                maximumPixelSize = 780
-            )
             mediaScope.launch publishArtwork@{
+                if (!current()) return@publishArtwork
+                val displayed = _artwork.value
+                if (displayed.artworkId == transfer.artworkId && displayed.bitmap != null &&
+                    displayed.quality.rank > transfer.quality.rank && !displayed.cacheRequiresRefresh
+                ) {
+                    requestedArtwork.remove("${transfer.artworkId}|${wireQuality(transfer.quality)}")
+                    _artwork.update { it.copy(loadingStage = ArtworkLoadingStage.HQ_READY) }
+                    return@publishArtwork
+                }
                 if (!MediaIdentityPolicy.transferStillBelongsToCurrentTrack(
                         currentTrackId = _playback.value.trackId,
                         transferTrackId = transfer.artworkId,
@@ -1958,6 +2199,7 @@ class ControllerRepository(
                     expectedChunks = transfer.expectedChunks,
                     cacheRequiresRefresh = false
                 )
+                artworkCache.store(scope, transfer.artworkId, transfer.quality, data, bitmap, 780)
                 logStore.append(
                     "[Artwork] published id=${transfer.artworkId} " +
                         "quality=${wireQuality(transfer.quality)} bytes=${data.size}"
@@ -1966,10 +2208,11 @@ class ControllerRepository(
                 if (transfer.quality == ArtworkQuality.PREVIEW) {
                     scheduleHqArtworkPrefetch(transfer.artworkId, hqDelayMs())
                 } else if (_settings.value.artworkEnhancementEnabled) {
-                    scope.launch {
+                    enhancementJob?.cancel()
+                    enhancementJob = scope.launch {
                         val enhanced = ArtworkEnhancer.enhance(bitmap)
                         mediaScope.launch publish@{
-                            if (_playback.value.trackId != transfer.artworkId ||
+                            if (!current() || !_settings.value.artworkEnhancementEnabled ||
                                 _artwork.value.bitmap !== bitmap || enhanced === bitmap
                             ) return@publish
                             _artwork.update {
@@ -2188,6 +2431,9 @@ class ControllerRepository(
         epoch: Long
     ) {
         if (epoch != artworkRestoreEpoch.get() || _playback.value.trackId != id) return
+        val shown = _artwork.value
+        if (shown.artworkId == id && shown.bitmap != null && !shown.restoredSnapshot &&
+            shown.quality.rank >= cached.quality.rank && !shown.cacheRequiresRefresh) return
         _artwork.value = ArtworkState(
             artworkId = id,
             bitmap = cached.bitmap,
@@ -2360,11 +2606,6 @@ class ControllerRepository(
         activeFullLyricsRequest = null
         legacyLyricsRetryCount = 0
         lastLegacyPartialPublishAtMs = 0L
-        pendingSecondaryModes.clear()
-        secondaryRequestInFlightMode = null
-        completedSecondaryKeys.clear()
-        requestedSecondaryKeys.clear()
-        secondaryRetryCounts.clear()
         delayedLyricsRetryKeys.clear()
         qrcWaitRetryCounts.clear()
         _lyrics.value = LyricsState(
@@ -2378,24 +2619,20 @@ class ControllerRepository(
     }
 
     private fun resetTransfers(reason: String) {
+        enhancementJob?.cancel()
+        enhancementJob = null
         synchronized(transferLock) {
             cancelFullLyricsTimers()
             activeFullLyricsRequest = null
             legacyLyricsRetryCount = 0
             lyricWindowRequestTimeout?.cancel()
             lyricWindowRequestTimeout = null
-            secondaryTransferTimeout?.cancel()
-            secondaryTransferTimeout = null
+            resetSecondary()
             trackInfoTransfer = null
             lyricWindowTransfer = null
             activeLyricWindowRequest = null
             legacyLyricsTransfer = null
             binaryLyricsTransfer = null
-            secondaryTransfer = null
-            secondaryRequestInFlightMode = null
-            pendingSecondaryModes.clear()
-            requestedSecondaryKeys.clear()
-            secondaryRetryCounts.clear()
             artworkRequestTimeout?.cancel()
             artworkRequestTimeout = null
             artworkTransferTimeout?.cancel()
@@ -2417,21 +2654,49 @@ class ControllerRepository(
     }
 
     private fun saveSnapshotDebounced() {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastSnapshotSaveAtMs < 350L) return
-        lastSnapshotSaveAtMs = now
-        val playback = _playback.value
-        val lyrics = _lyrics.value.lines
-        val artworkId = _artwork.value.artworkId
-        scope.launch {
-            delay(350L)
-            if (_playback.value.trackId == playback.trackId &&
-                MediaIdentityPolicy.generationMatches(
-                    _playback.value.generation,
-                    playback.generation
+        snapshotSignals.trySend(Unit)
+    }
+
+    // One writer takes the latest complete state at the end of each window.
+    // The store dispatches file operations to IO, leaving the media reducer
+    // free to process the next BLE packet even if the disk is stalled.
+    private suspend fun persistSnapshots() {
+        var previous: RestoredNowPlayingSnapshot? = null
+        var savedAt = 0L
+        for (signal in snapshotSignals) {
+            if (!snapshotClearPending) delay(350L)
+            snapshotSignals.tryReceive()
+            try {
+                if (snapshotClearPending) {
+                    snapshotClearPending = false
+                    previous = null
+                    snapshotStore.clear()
+                }
+                val playing = _playback.value
+                if (playing.trackId.isBlank() || playing.title.isBlank() || playing.title == "-" ||
+                    playing.restoredSnapshot || liveTrackLink != _connection.value.generation
+                ) continue
+                val lyric = _lyrics.value
+                val lines = if (lyric.trackId == playing.trackId &&
+                    MediaIdentityPolicy.generationMatches(lyric.generation, playing.generation)
+                ) lyricWindowAround(lyric.lines).toList() else emptyList()
+                // Only compare fields actually persisted in version 1. Do not
+                // retain a subList backed by the entire lyrics document.
+                val snapshot = RestoredNowPlayingSnapshot(
+                    playback = playing.copy(isPlaying = false, receivedAtElapsedMs = 0L,
+                        volumeCurrent = 0, volumeMax = 0),
+                    lines = lines,
+                    artworkId = _artwork.value.artworkId.takeIf { it == playing.trackId }.orEmpty()
                 )
-            ) {
-                snapshotStore.save(playback, lyricWindowAround(lyrics), artworkId)
+                val now = SystemClock.elapsedRealtime()
+                if (previous == snapshot && now - savedAt < NowPlayingSnapshotStore.MAXIMUM_AGE_MS / 2) continue
+                snapshotStore.save(snapshot.playback, lines, snapshot.artworkId)
+                savedAt = now
+                previous = snapshot
+            } catch (_: java.io.IOException) {
+                logStore.append("[Snapshot] disk update failed")
+            } catch (_: SecurityException) {
+                logStore.append("[Snapshot] disk access denied")
             }
         }
     }
@@ -2461,7 +2726,7 @@ class ControllerRepository(
             )
         ) return false
         if (incomingGeneration > 0L && incomingGeneration > playback.generation) {
-            _playback.value = playback.copy(generation = incomingGeneration)
+            _playback.update { it.copy(generation = incomingGeneration) }
             _lyrics.update {
                 if (it.trackId == trackId) it.copy(generation = incomingGeneration) else it
             }
@@ -2524,11 +2789,29 @@ class ControllerRepository(
         val attempt: Int
     )
 
-    private data class LegacyLyricsTransfer(
+    private class LegacyLyricsTransfer(
         val trackId: String,
         val expectedCount: Int,
-        val lines: MutableMap<Int, LyricLine> = HashMap()
-    )
+        val generation: Long
+    ) {
+        private val slots = arrayOfNulls<LyricLine>(expectedCount)
+        var received = 0
+            private set
+
+        fun matches(value: JSONObject, playback: PlaybackState): Boolean =
+            playback.trackId == trackId && value.optString("trackId") == trackId &&
+                MediaIdentityPolicy.generationMatches(playback.generation, generation) &&
+                MediaIdentityPolicy.generationMatches(playback.generation, value.optLong("generation"))
+
+        fun accept(line: LyricLine): Boolean {
+            if (line.index !in slots.indices || slots[line.index] == line) return false
+            if (slots[line.index] == null) received++
+            slots[line.index] = line
+            return true
+        }
+
+        fun snapshot(): List<LyricLine> = slots.filterNotNullTo(ArrayList(received))
+    }
 
     private data class FullLyricsRequest(
         val trackId: String,
@@ -2560,7 +2843,8 @@ class ControllerRepository(
         val transferId: String,
         val mode: String,
         val expectedItems: Int,
-        val parts: MutableMap<Int, SecondaryLineParts> = HashMap()
+        val parts: MutableMap<Int, SecondaryLineParts> = HashMap(),
+        val completed: MutableMap<Int, String?> = HashMap()
     ) {
         fun matches(value: JSONObject, currentTrackId: String): Boolean =
             trackId == currentTrackId &&
@@ -2604,8 +2888,6 @@ class ControllerRepository(
         private const val MAX_QRC_WAIT_RETRIES = 4
         private val QRC_WAIT_RETRY_DELAYS_MS = longArrayOf(800L, 1_500L, 3_000L, 5_000L)
         private const val PARTIAL_LYRICS_PUBLISH_MS = 250L
-        private const val SECONDARY_START_TIMEOUT_MS = 3_000L
-        private const val SECONDARY_TRANSFER_TIMEOUT_MS = 6_000L
         private const val MAX_SECONDARY_RETRIES = 1
         private const val ARTWORK_REQUEST_TIMEOUT_MS = 3_500L
         private const val ARTWORK_TRANSFER_TIMEOUT_MS = 6_500L
@@ -2614,6 +2896,9 @@ class ControllerRepository(
         private const val VOLUME_SYNC_TIMEOUT_MS = 2_000L
         private const val MAX_VOLUME_SYNC_RETRIES = 1
         private const val DIAGNOSTIC_TRANSFER_TIMEOUT_MS = 6_000L
+        private val TRANSIENT_SECONDARY_REASONS = setOf(
+            "busy", "lyrics loading", "read timeout", "prepare failed", "MTU changed", "repack failed"
+        )
         private val SECONDARY_MODES = setOf("translation", "romanization")
     }
 }

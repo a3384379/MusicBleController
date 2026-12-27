@@ -156,6 +156,12 @@ final class ArtworkImageCache: @unchecked Sendable {
         ioQueue.async(execute: work)
     }
 
+    func evictOriginal(id: String, quality: String) {
+        for size in [Self.mainArtworkMaximumPixelSize, Self.historyArtworkMaximumPixelSize] {
+            images.removeObject(forKey: cacheKey(artworkId: id, quality: quality, maximumPixelSize: size))
+        }
+    }
+
     func removeAllDecodedImages() {
         images.removeAllObjects()
     }

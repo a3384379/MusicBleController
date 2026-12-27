@@ -16,6 +16,7 @@ import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NavigateBefore
 import androidx.compose.material.icons.filled.NavigateNext
@@ -86,23 +88,27 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -121,13 +127,21 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -135,7 +149,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -159,6 +172,8 @@ import com.example.controllerapp.model.LyricDisplayMode
 import com.example.controllerapp.model.LyricLine
 import com.example.controllerapp.model.LyricLoadingStage
 import com.example.controllerapp.model.LyricsState
+import com.example.controllerapp.model.SecondaryPhase
+import com.example.controllerapp.model.SecondaryProgress
 import com.example.controllerapp.model.PlaybackPerformanceMode
 import com.example.controllerapp.model.PlaybackState
 import com.example.controllerapp.protocol.LyricTimeline
@@ -167,6 +182,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 private object Routes {
     const val PLAYER = "player"
@@ -211,16 +227,22 @@ fun ControllerApp(viewModel: ControllerViewModel) {
 }
 
 @Composable
+private fun ControllerViewModel.collectReaderLyrics(): State<LyricsState> {
+    val initial = remember(this) { lyrics.value.forReading() }
+    return readerLyrics.collectAsStateWithLifecycle(initial)
+}
+
+@Composable
 private fun PlayerScreen(
     viewModel: ControllerViewModel,
     navController: NavHostController
 ) {
     val connection by viewModel.connection.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
-    val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
+    val lyrics by viewModel.collectReaderLyrics()
     val artwork by viewModel.artwork.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val position by viewModel.displayedPositionMs.collectAsStateWithLifecycle()
+    val position = viewModel.displayedPositionMs.collectAsStateWithLifecycle()
     val reduceAnimations by viewModel.reduceAnimations.collectAsStateWithLifecycle()
 
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -382,13 +404,13 @@ private fun PlayerBody(
     artwork: ArtworkState,
     settings: ControllerSettings,
     reduceAnimations: Boolean,
-    positionMs: Long,
+    positionMs: State<Long>,
     onOpenLyrics: () -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onSeek: (Long) -> Unit,
-    onVolume: (Int) -> Unit,
+    onVolume: (Int) -> Boolean,
     onRetryLyrics: () -> Unit,
     onRetryArtwork: () -> Unit
 ) {
@@ -528,13 +550,13 @@ private fun PlayerControlsPanel(
     artwork: ArtworkState,
     settings: ControllerSettings,
     reduceAnimations: Boolean,
-    positionMs: Long,
+    positionMs: State<Long>,
     onOpenLyrics: () -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
     onNext: () -> Unit,
     onSeek: (Long) -> Unit,
-    onVolume: (Int) -> Unit,
+    onVolume: (Int) -> Boolean,
     onRetryLyrics: () -> Unit,
     onRetryArtwork: () -> Unit,
     modifier: Modifier = Modifier
@@ -558,7 +580,12 @@ private fun PlayerControlsPanel(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        // Share the document index and observe clock ticks only at the
+        // spectrum, seek slider and active word. The rest changes by line.
+        val current = rememberCurrentLine(lyrics.lines, positionMs,
+            settings.lyricOffsetMs, lyrics.currentLineIndex)
         NaturalSpectrum(
+            current = current,
             playback = playback,
             lyrics = lyrics,
             settings = settings,
@@ -566,12 +593,15 @@ private fun PlayerControlsPanel(
             animated = !reduceAnimations
         )
         CompactLyrics(
+            currentLine = current,
             lyrics = lyrics,
             settings = settings,
             positionMs = positionMs,
             onClick = onOpenLyrics
         )
-        PlaybackProgress(playback, positionMs, connection.connected, onSeek)
+        key(connection.generation) {
+            PlaybackProgress(playback, positionMs, connection.connected, onSeek)
+        }
         Row(
             Modifier.fillMaxWidth().padding(vertical = 6.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
@@ -604,7 +634,9 @@ private fun PlayerControlsPanel(
                 Icon(Icons.Default.SkipNext, null, Modifier.size(34.dp))
             }
         }
-        VolumeControl(playback, connection.connected, onVolume)
+        key(connection.generation) {
+            VolumeControl(playback, connection.connected, onVolume)
+        }
         AnimatedVisibility(settings.experienceMode == AppExperienceMode.DEBUG) {
             DebugTransferStatus(lyrics, artwork, onRetryLyrics, onRetryArtwork)
         }
@@ -614,22 +646,21 @@ private fun PlayerControlsPanel(
 
 @Composable
 private fun NaturalSpectrum(
+    current: State<Int>,
     playback: PlaybackState,
     lyrics: LyricsState,
     settings: ControllerSettings,
-    positionMs: Long,
+    positionMs: State<Long>,
     animated: Boolean
 ) {
-    val lyricPositionMs = positionMs + settings.lyricOffsetMs
-    val linePosition = currentLineIndex(
-        lyrics.lines,
-        lyricPositionMs,
-        lyrics.currentLineIndex
-    )
-    val line = lyrics.lines.getOrNull(linePosition)
+    val framePosition = if (animated) positionMs.value else 0L
+    val lyricPositionMs = framePosition + settings.lyricOffsetMs
+    val line = if (animated) lyrics.lines.getOrNull(current.value) else null
     val wordPosition = line?.let { LyricTimeline.currentWordPosition(it, lyricPositionMs) } ?: -1
     val engine = remember(playback.trackId) { NaturalSpectrumEngine() }
-    val framePosition = if (animated) positionMs else 0L
+    val signature = remember(line?.index, wordPosition) {
+        if (line != null) "${line.index}:$wordPosition" else ""
+    }
     val levels = remember(
         playback.trackId,
         framePosition,
@@ -646,11 +677,7 @@ private fun NaturalSpectrum(
                 lyricProgress = line?.let {
                     LyricTimeline.lineProgress(it, lyricPositionMs)
                 } ?: 0f,
-                wordSignature = if (animated && line != null) {
-                    "${line.index}:$wordPosition"
-                } else {
-                    ""
-                }
+                wordSignature = signature
             )
         )
     }
@@ -659,6 +686,12 @@ private fun NaturalSpectrum(
         playback.isPlaying && animated -> 0.72f
         playback.isPlaying -> 0.32f
         else -> 0.22f
+    }
+    val baseline = remember(accent, opacity) {
+        Brush.horizontalGradient(listOf(Color.Transparent, accent.copy(alpha = opacity * 0.28f), Color.Transparent))
+    }
+    val barColors = remember(accent, opacity) {
+        listOf(accent.copy(alpha = opacity), accent.copy(alpha = opacity * 0.42f))
     }
     Canvas(
         Modifier.fillMaxWidth(0.58f)
@@ -672,9 +705,7 @@ private fun NaturalSpectrum(
         val barWidth = (spacing - gap).coerceAtLeast(2.4f)
         val centerY = size.height / 2f
         drawLine(
-            brush = Brush.horizontalGradient(
-                listOf(Color.Transparent, accent.copy(alpha = opacity * 0.28f), Color.Transparent)
-            ),
+            brush = baseline,
             start = Offset(0f, centerY),
             end = Offset(size.width, centerY),
             strokeWidth = 1.2f
@@ -685,10 +716,7 @@ private fun NaturalSpectrum(
             val left = index * spacing + (spacing - barWidth) / 2f
             drawRoundRect(
                 brush = Brush.verticalGradient(
-                    colors = listOf(
-                        accent.copy(alpha = opacity),
-                        accent.copy(alpha = opacity * 0.42f)
-                    ),
+                    colors = barColors,
                     startY = top,
                     endY = top + height
                 ),
@@ -701,23 +729,20 @@ private fun NaturalSpectrum(
 }
 
 @Composable
-private fun CompactLyrics(
+internal fun CompactLyrics(
+    currentLine: State<Int>,
     lyrics: LyricsState,
     settings: ControllerSettings,
-    positionMs: Long,
+    positionMs: State<Long>,
     onClick: () -> Unit
 ) {
-    val currentIndex = currentLineIndex(
-        lyrics.lines,
-        positionMs + settings.lyricOffsetMs,
-        lyrics.currentLineIndex
-    )
+    val currentIndex = currentLine.value
     val previous = lyrics.lines.getOrNull(currentIndex - 1)
     val current = lyrics.lines.getOrNull(currentIndex)
     val next = lyrics.lines.getOrNull(currentIndex + 1)
     Box(
         modifier = Modifier.fillMaxWidth()
-            .height(172.dp)
+            .heightIn(min = 172.dp)
             .clickable(onClick = onClick)
             .testTag("compact_lyrics")
     ) {
@@ -735,8 +760,10 @@ private fun CompactLyrics(
                 textAlign = TextAlign.Center
             )
             if (current != null) {
-                WordHighlightedText(current, positionMs + settings.lyricOffsetMs)
-                lyricAuxiliaryLines(current, settings.lyricDisplayMode).take(2).forEach { text ->
+                WordHighlightedText(current, positionMs, settings.lyricOffsetMs)
+                remember(current, settings.lyricDisplayMode) {
+                    lyricAuxiliaryLines(current, settings.lyricDisplayMode)
+                }.forEach { text ->
                     Text(
                         text,
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
@@ -771,7 +798,8 @@ private fun CompactLyrics(
 @Composable
 private fun WordHighlightedText(
     line: LyricLine,
-    positionMs: Long,
+    clock: State<Long>,
+    offsetMs: Long,
     modifier: Modifier = Modifier,
     fontSizeValue: Int = if (line.text.length > 42) 16 else 20,
     lineHeightValue: Int = if (line.text.length > 42) 21 else 26,
@@ -780,19 +808,23 @@ private fun WordHighlightedText(
     pendingColor: Color = Color.White.copy(alpha = 0.45f),
     maxLines: Int = 3
 ) {
-    val characterProgresses = LyricTimeline.characterProgresses(line, positionMs)
-    val value = buildAnnotatedString {
-        line.text.forEachIndexed { index, character ->
-            withStyle(
-                SpanStyle(
-                    color = lerp(
-                        pendingColor,
-                        highlightColor,
-                        characterProgresses.getOrElse(index) { 0f }
-                    )
-                )
-            ) {
-                append(character)
+    // Keep clock invalidations local to the text. The row also owns the
+    // seek action, its custom layout, and optional translations.
+    val positionMs = clock.value + offsetMs
+    val layout = remember(line) { LyricTimeline.HighlightLayout(line) }
+    val value = remember(layout, positionMs, highlightColor, pendingColor) {
+        val amounts = layout.progresses(positionMs)
+        buildAnnotatedString {
+            append(line.text)
+            // Long completed/pending runs need a single span, preserving
+            // distinct per-character QRC fractions on the sweeping edge.
+            var start = 0
+            while (start < amounts.size) {
+                val amount = amounts[start]
+                var end = start + 1
+                while (end < amounts.size && amounts[end] == amount) end++
+                addStyle(SpanStyle(color = lerp(pendingColor, highlightColor, amount)), start, end)
+                start = end
             }
         }
     }
@@ -808,73 +840,144 @@ private fun WordHighlightedText(
     )
 }
 
-@Composable
-private fun PlaybackProgress(
-    playback: PlaybackState,
-    positionMs: Long,
-    enabled: Boolean,
-    onSeek: (Long) -> Unit
-) {
-    var dragged by remember(playback.trackId) { mutableStateOf<Float?>(null) }
-    val maximum = playback.durationMs.coerceAtLeast(1L).toFloat()
-    val shown = dragged ?: positionMs.coerceIn(0L, maximum.toLong()).toFloat()
-    Column(Modifier.fillMaxWidth()) {
-        Slider(
-            value = shown.coerceIn(0f, maximum),
-            valueRange = 0f..maximum,
-            enabled = enabled && playback.durationMs > 0L,
-            onValueChange = { dragged = it },
-            onValueChangeFinished = {
-                dragged?.let { onSeek(it.toLong()) }
-                dragged = null
+// Material may deliver onValueChangeFinished before the parent's cancellation.
+// A real UP crosses the initial pass first. Keyboard and accessibility have no
+// pointer. Keep this out of snapshot state so movement can't recompose the UI.
+private data class SliderTouch(val cancel: () -> Unit) : ModifierNodeElement<SliderTouch.Observer>() {
+    var pressed = false
+        private set
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "sliderTouch"
+        properties["pressed"] = pressed
+    }
+
+    override fun create() = Observer(this)
+    override fun update(node: Observer) { node.touch = this }
+
+    class Observer(var touch: SliderTouch) : Modifier.Node(), PointerInputModifierNode {
+        override fun onPointerEvent(pointerEvent: PointerEvent, pass: PointerEventPass, bounds: IntSize) {
+            if (pass == PointerEventPass.Initial) touch.pressed = pointerEvent.changes.any { it.pressed }
+        }
+
+        override fun onCancelPointerInput() {
+            if (touch.pressed) {
+                touch.pressed = false
+                touch.cancel()
             }
-        )
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(formatDuration(shown.toLong()), style = MaterialTheme.typography.labelSmall)
-            Text(formatDuration(playback.durationMs), style = MaterialTheme.typography.labelSmall)
         }
     }
 }
 
 @Composable
-private fun VolumeControl(
+internal fun PlaybackProgress(
+    playback: PlaybackState,
+    positionMs: State<Long>,
+    enabled: Boolean,
+    onSeek: (Long) -> Unit
+) {
+    val canSeek = enabled && playback.durationMs > 0L
+    val drag = remember(playback.trackId, playback.generation, canSeek) { mutableStateOf<Float?>(null) }
+    var dragged by drag
+    val touch = remember(drag) { SliderTouch { drag.value = null } }
+    val maximum = playback.durationMs.coerceAtLeast(1L).toFloat()
+    val shown = (dragged ?: positionMs.value.toFloat()).coerceIn(0f, maximum)
+    val elapsed = remember(shown.toLong() / 1_000L) { formatDuration(shown.toLong()) }
+    val duration = remember(playback.durationMs) { formatDuration(playback.durationMs) }
+    Column(Modifier.fillMaxWidth()) {
+        // Retire the old pointer gesture when switching songs or disconnecting.
+        key(playback.trackId, playback.generation, canSeek) {
+            Slider(
+                value = shown,
+                valueRange = 0f..maximum,
+                enabled = canSeek,
+                onValueChange = { if (canSeek) dragged = it },
+                onValueChangeFinished = {
+                    if (canSeek && !touch.pressed) dragged?.let { onSeek(it.toLong().coerceIn(0, playback.durationMs)) }
+                    dragged = null
+                },
+                modifier = Modifier.then(touch).testTag("playback_seek").semantics {
+                    contentDescription = "播放进度"
+                    stateDescription = "$elapsed，共 $duration"
+                }
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(elapsed, style = MaterialTheme.typography.labelSmall)
+            Text(duration, style = MaterialTheme.typography.labelSmall)
+        }
+    }
+}
+
+@Composable
+internal fun VolumeControl(
     playback: PlaybackState,
     enabled: Boolean,
-    onVolume: (Int) -> Unit
+    onVolume: (Int) -> Boolean
 ) {
-    val sliderState = remember { VolumeSliderState() }
-    val value = sliderState.displayedValue(playback.volumeCurrent, playback.volumeMax)
-    LaunchedEffect(enabled, playback.volumeMax) {
-        if (!enabled || playback.volumeMax <= 0) sliderState.cancel()
+    val editable = enabled && playback.volumeMax > 0
+    val sliderState = remember(editable, playback.volumeMax) { VolumeSliderState() }
+    val touch = remember(sliderState) { SliderTouch(sliderState::cancel) }
+    val send by rememberUpdatedState(onVolume)
+    // Bound tick storage even if a malformed remote maximum is received.
+    val steps = if (playback.volumeMax in 2..255) playback.volumeMax - 1 else 0
+    val density = LocalDensity.current
+    val style = LocalTextStyle.current
+    val measurer = rememberTextMeasurer()
+    val levelWidth = remember(measurer, density, style, playback.volumeMax) {
+        val label = playback.volumeMax.coerceAtLeast(0).toString()
+        val width = measurer.measure(label, style, maxLines = 1).size.width
+        with(density) { (width.toDp() + 4.dp).coerceAtLeast(34.dp) }
     }
-    LaunchedEffect(sliderState.draggedValue, enabled, playback.volumeMax) {
-        if (sliderState.draggedValue != null && enabled && playback.volumeMax > 0) {
+    val value = sliderState.displayedValue(playback.volumeCurrent, playback.volumeMax)
+    val target = sliderState.target(playback.volumeMax)
+    LaunchedEffect(sliderState, target, playback.volumeMax) {
+        if (target != null && editable) {
             delay(90L)
-            onVolume(sliderState.displayedValue(playback.volumeCurrent, playback.volumeMax).toInt())
+            sliderState.preview(target, playback.volumeMax, send)
+        }
+    }
+    val pending = sliderState.pending
+    LaunchedEffect(pending) {
+        if (pending != null) {
+            // Keep the thumb at the accepted target through a delayed echo.
+            // An absent acknowledgement must never leave it stuck there.
+            delay(650L)
+            sliderState.clearPending(pending)
+        }
+    }
+    LaunchedEffect(pending, playback.volumeCurrent, playback.volumeMax) {
+        if (pending != null && (pending.value == playback.volumeCurrent || pending.value > playback.volumeMax)) {
+            sliderState.clearPending(pending)
         }
     }
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(Icons.AutoMirrored.Filled.VolumeUp, "音量", Modifier.size(20.dp))
-        Slider(
-            value = value.coerceIn(0f, playback.volumeMax.coerceAtLeast(1).toFloat()),
-            valueRange = 0f..playback.volumeMax.coerceAtLeast(1).toFloat(),
-            enabled = enabled && playback.volumeMax > 0,
-            onValueChange = {
-                sliderState.drag(it)
-            },
-            onValueChangeFinished = {
-                if (enabled && playback.volumeMax > 0) {
-                    sliderState.finish(playback.volumeCurrent, playback.volumeMax)?.let(onVolume)
-                } else {
-                    sliderState.cancel()
+        Icon(Icons.AutoMirrored.Filled.VolumeUp, null, Modifier.size(20.dp))
+        key(editable, playback.volumeMax) {
+            Slider(
+                value = value,
+                valueRange = 0f..playback.volumeMax.coerceAtLeast(1).toFloat(),
+                enabled = editable,
+                steps = steps,
+                colors = SliderDefaults.colors(
+                    activeTickColor = Color.Transparent,
+                    inactiveTickColor = Color.Transparent
+                ),
+                onValueChange = { if (editable && it.isFinite()) sliderState.drag(it.roundToInt().toFloat()) },
+                onValueChangeFinished = {
+                    if (editable && !touch.pressed) sliderState.finish(playback.volumeCurrent, playback.volumeMax, send)
+                    else sliderState.cancel()
+                },
+                modifier = Modifier.weight(1f).then(touch).testTag("playback_volume").semantics {
+                    contentDescription = "音量"
+                    stateDescription = "${value.toInt()}，共 ${playback.volumeMax.coerceAtLeast(0)} 档"
                 }
-            },
-            modifier = Modifier.weight(1f)
-        )
-        Text("${value.toInt()}", Modifier.width(34.dp), textAlign = TextAlign.End)
+            )
+        }
+        Text("${value.toInt()}", Modifier.width(levelWidth), maxLines = 1, textAlign = TextAlign.End)
     }
 }
 
@@ -949,23 +1052,75 @@ private fun FullLyricsScreen(
 ) {
     val connection by viewModel.connection.collectAsStateWithLifecycle()
     val playback by viewModel.playback.collectAsStateWithLifecycle()
-    val lyrics by viewModel.lyrics.collectAsStateWithLifecycle()
+    val lyrics by viewModel.collectReaderLyrics()
     val artwork by viewModel.artwork.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
-    val position by viewModel.displayedPositionMs.collectAsStateWithLifecycle()
+    val position = viewModel.displayedPositionMs.collectAsStateWithLifecycle()
     val reduceAnimations by viewModel.reduceAnimations.collectAsStateWithLifecycle()
     LaunchedEffect(lyrics.trackId, lyrics.isFinal) {
         if (lyrics.trackId.isNotBlank() && !lyrics.isFinal) viewModel.ensureFullLyrics()
+    }
+    LaunchedEffect(lyrics.secondaryDisplay, lyrics.isFinal, settings.lyricDisplayMode) {
+        viewModel.consumeSecondaryDisplay(lyrics, settings.lyricDisplayMode)
     }
     FullLyricsContent(
         connection = connection, playback = playback, lyrics = lyrics, artwork = artwork,
         settings = settings, position = position, navController = navController,
         reduceAnimations = reduceAnimations,
         onModeSelected = viewModel::updateLyricMode, onRetry = viewModel::retryLyrics,
+        onRetrySecondary = viewModel::retrySecondary,
         onSeek = viewModel::seekTo, onPrevious = viewModel::previous,
         onPlayPause = viewModel::playPause, onNext = viewModel::next
     )
 }
+
+// Observe the line and the measured row only here. A line change must not
+// recompose the header, secondary controls, transport buttons or artwork.
+@Composable
+private fun FollowCurrentLyric(
+    listState: LazyListState,
+    lyrics: LyricsState,
+    currentLine: State<Int>,
+    following: Boolean,
+    isDragged: Boolean,
+    reduceAnimations: Boolean
+) {
+    val current = currentLine.value
+    val lyricViewportHeight by remember(listState) {
+        derivedStateOf {
+            (listState.layoutInfo.viewportEndOffset -
+                listState.layoutInfo.viewportStartOffset).coerceAtLeast(0)
+        }
+    }
+    val lyricTopPaddingPx = with(LocalDensity.current) { 24.dp.roundToPx() }
+    val currentId = lyrics.lines.getOrNull(current)?.index
+    val rowHeight by remember(listState, current, currentId, following) {
+        derivedStateOf {
+            if (!following || currentId == null) 0 else listState.layoutInfo.visibleItemsInfo
+                .firstOrNull { it.index == current && it.key == currentId }?.size ?: 0
+        }
+    }
+    var lastFollowed by remember(lyrics.trackId, lyrics.generation) { mutableIntStateOf(-1) }
+    LaunchedEffect(lyrics.trackId, lyrics.generation, current, currentId, following,
+        lyrics.isFinal, lyricViewportHeight, rowHeight, isDragged, reduceAnimations) {
+        if (!following || currentId == null || lyricViewportHeight <= 0 || isDragged) {
+            lastFollowed = -1
+            return@LaunchedEffect
+        }
+        // Materialize off-screen targets once, then use the measured row
+        // height. Sliding windows can keep the same position but change ID.
+        val offset = LyricBrowsePolicy.followOffsetPx(lyricViewportHeight, lyricTopPaddingPx, rowHeight)
+        val animate = !reduceAnimations && rowHeight > 0 && lastFollowed >= 0 &&
+            kotlin.math.abs(current - lastFollowed) == 1
+        lastFollowed = current
+        if (animate) listState.animateScrollToItem(current, offset)
+        else listState.scrollToItem(current, offset)
+    }
+}
+
+@Composable
+internal fun rememberIsCurrentLine(current: State<Int>, position: Int): State<Boolean> =
+    remember(current, position) { derivedStateOf { current.value == position } }
 
 @Composable
 internal fun FullLyricsContent(
@@ -974,7 +1129,7 @@ internal fun FullLyricsContent(
     lyrics: LyricsState,
     artwork: ArtworkState,
     settings: ControllerSettings,
-    position: Long,
+    position: State<Long>,
     navController: NavHostController,
     reduceAnimations: Boolean,
     onModeSelected: (LyricDisplayMode) -> Unit,
@@ -982,14 +1137,12 @@ internal fun FullLyricsContent(
     onSeek: (Long) -> Unit,
     onPrevious: () -> Unit,
     onPlayPause: () -> Unit,
-    onNext: () -> Unit
+    onNext: () -> Unit,
+    onRetrySecondary: (String, SecondaryProgress) -> Unit = { _, _ -> }
 ) {
     val displayLines = lyrics.lines
-    val current = currentLineIndex(
-        displayLines,
-        position + settings.lyricOffsetMs,
-        lyrics.currentLineIndex
-    )
+    val currentLine = rememberCurrentLine(displayLines, position,
+        settings.lyricOffsetMs, lyrics.currentLineIndex)
     val listState = rememberLazyListState()
     var following by remember { mutableStateOf(true) }
     var selectedLineId by remember { mutableStateOf<Int?>(null) }
@@ -999,6 +1152,7 @@ internal fun FullLyricsContent(
     val isDragged by listState.interactionSource.collectIsDraggedAsState()
     val nearestVisibleLineId by remember {
         derivedStateOf {
+            if (following || !selectionFromScroll) return@derivedStateOf null
             val layout = listState.layoutInfo
             val viewportCenter = (layout.viewportStartOffset + layout.viewportEndOffset) / 2
             LyricBrowsePolicy.nearestLine(
@@ -1013,26 +1167,19 @@ internal fun FullLyricsContent(
             )
         }
     }
-    val lyricViewportHeight by remember {
-        derivedStateOf {
-            (listState.layoutInfo.viewportEndOffset -
-                listState.layoutInfo.viewportStartOffset).coerceAtLeast(0)
-        }
+    val secondary = remember(
+        lyrics.fullLines, lyrics.secondaryProgress, lyrics.isFinal, settings.lyricDisplayMode, connection.connected
+    ) { secondaryStatus(lyrics, settings.lyricDisplayMode, connection.connected) }
+    val retryLanguage: (() -> Unit)? = secondary?.retryMode?.let { mode ->
+        val token = lyrics.secondaryProgress.getValue(mode)
+        return@let { onRetrySecondary(mode, token) }
     }
-    val lyricTopPaddingPx = with(LocalDensity.current) { 24.dp.roundToPx() }
-    val missingMessage = secondaryMissingMessage(displayLines, settings.lyricDisplayMode, lyrics.isFinal)
-    LaunchedEffect(lyrics.trackId) {
+    LaunchedEffect(lyrics.trackId, lyrics.generation) {
         following = true
         selectedLineId = null
         selectionFromScroll = false
     }
-    LaunchedEffect(lyrics.trackId, current, following, lyrics.isFinal, lyricViewportHeight, reduceAnimations) {
-        if (following && lyricViewportHeight > 0 && current >= 0 && current < displayLines.size) {
-            val offset = -(lyricViewportHeight / 2 - lyricTopPaddingPx).coerceAtLeast(0)
-            if (reduceAnimations) listState.scrollToItem(current, offset)
-            else listState.animateScrollToItem(current, offset)
-        }
-    }
+    FollowCurrentLyric(listState, lyrics, currentLine, following, isDragged, reduceAnimations)
     LaunchedEffect(isDragged) {
         if (isDragged) {
             following = false
@@ -1040,12 +1187,12 @@ internal fun FullLyricsContent(
         }
     }
     LaunchedEffect(listState) {
-        snapshotFlow { listState.isScrollInProgress }.collect { scrolling ->
-            if (!scrolling) lastScrollEndMs = SystemClock.uptimeMillis()
+        var wasScrolling = false
+        snapshotFlow { listState.isScrollInProgress to following }.collect { (scrolling, autoFollow) ->
+            if (wasScrolling && !scrolling) lastScrollEndMs = SystemClock.uptimeMillis()
+            if (!autoFollow && scrolling) selectionFromScroll = true
+            wasScrolling = scrolling
         }
-    }
-    LaunchedEffect(following, listState.isScrollInProgress) {
-        if (!following && listState.isScrollInProgress) selectionFromScroll = true
     }
     LaunchedEffect(nearestVisibleLineId, following, selectionFromScroll) {
         if (!following && selectionFromScroll) {
@@ -1078,19 +1225,20 @@ internal fun FullLyricsContent(
             CompositionLocalProvider(LocalContentColor provides Color.White) {
                 BoxWithConstraints(Modifier.fillMaxSize().padding(padding)) {
                 val compactHeight = maxHeight < 420.dp
+                val compactSelector = compactScreen && maxWidth < 560.dp * LocalDensity.current.fontScale
                 Column(
                     Modifier.fillMaxSize()
-                        .padding(horizontal = 20.dp)
+                        .padding(horizontal = if (compactSelector) 10.dp else 20.dp)
                 ) {
                 if (!compactHeight) {
                 Text(
-                    playback.title.ifBlank { "等待 QQ 音乐" },
+                    playback.title.takeUnless { it.isBlank() || it == "-" } ?: "等待 QQ 音乐",
                     fontSize = 19.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
+                if (playback.artist.isNotBlank() && playback.artist != "-") Text(
                     playback.artist,
                     fontSize = 13.sp,
                     color = Color.White.copy(alpha = 0.58f),
@@ -1108,10 +1256,12 @@ internal fun FullLyricsContent(
                             selected = settings.lyricDisplayMode,
                             onSelected = onModeSelected,
                             modifier = Modifier.weight(1f),
+                            compact = compactSelector,
                             inlineStatus = if (!lyrics.isFinal && displayLines.isNotEmpty()) {
                                 lyricStageText(lyrics.loadingStage)
-                            } else missingMessage,
-                            onInlineRetry = onRetry.takeIf { !lyrics.isFinal && displayLines.isNotEmpty() }
+                            } else secondary?.text,
+                            onInlineRetry = if (!lyrics.isFinal && displayLines.isNotEmpty()) onRetry else retryLanguage,
+                            retryLabel = secondary?.retryLabel ?: "重试"
                         )
                     }
                 } else {
@@ -1119,13 +1269,31 @@ internal fun FullLyricsContent(
                     Box(Modifier.fillMaxWidth().height(64.dp), contentAlignment = Alignment.CenterStart) {
                         if (!lyrics.isFinal && displayLines.isNotEmpty()) {
                             FullLyricsLoadingBanner(lyrics, settings, onRetry)
-                        } else if (missingMessage != null) {
-                            Text(
-                                missingMessage,
-                                modifier = Modifier.testTag("lyrics_status"),
-                                fontSize = 12.sp,
-                                color = Color.White.copy(alpha = 0.85f)
-                            )
+                        } else if (secondary != null) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        secondary.text, modifier = Modifier.testTag("lyrics_status"),
+                                        fontSize = 12.sp, lineHeight = 16.sp, maxLines = 2,
+                                        color = Color.White.copy(alpha = 0.85f)
+                                    )
+                                    secondary.fraction?.let { fraction ->
+                                        Spacer(Modifier.height(6.dp))
+                                        LinearProgressIndicator(
+                                            progress = { fraction },
+                                            modifier = Modifier.fillMaxWidth().height(3.dp),
+                                            color = Color(0xff8ee6a3),
+                                            trackColor = Color.White.copy(alpha = 0.16f)
+                                        )
+                                    }
+                                }
+                                if (retryLanguage != null) {
+                                    TextButton(
+                                        onClick = retryLanguage,
+                                        colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
+                                    ) { Text(secondary.retryLabel) }
+                                }
+                            }
                         }
                     }
                 }
@@ -1172,12 +1340,13 @@ internal fun FullLyricsContent(
                         ) {
                             itemsIndexed(displayLines, key = { _, line -> line.index }) {
                                     linePosition, line ->
-                                val isCurrent = linePosition == current
+                                val isCurrent by rememberIsCurrentLine(currentLine, linePosition)
                                 val isBrowseSelected = !following &&
                                     line.index == selectedLineId
                                 FullLyricRow(
                                     line = line,
-                                    positionMs = position + settings.lyricOffsetMs,
+                                    clock = position,
+                                    offsetMs = settings.lyricOffsetMs,
                                     displayMode = settings.lyricDisplayMode,
                                     isCurrent = isCurrent,
                                     isBrowseSelected = isBrowseSelected,
@@ -1229,7 +1398,7 @@ internal fun FullLyricsContent(
                 }
                 if (compactHeight) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        LyricsReturnControl(following, Modifier.weight(1f)) {
+                        LyricsReturnControl(following, Modifier.weight(1f), compact = true) {
                             following = true
                             selectedLineId = null
                         }
@@ -1263,7 +1432,12 @@ internal fun FullLyricsContent(
 }
 
 @Composable
-private fun LyricsReturnControl(following: Boolean, modifier: Modifier = Modifier, onReturn: () -> Unit) {
+private fun LyricsReturnControl(
+    following: Boolean,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    onReturn: () -> Unit
+) {
     TextButton(
         onClick = onReturn,
         enabled = !following,
@@ -1271,8 +1445,16 @@ private fun LyricsReturnControl(following: Boolean, modifier: Modifier = Modifie
             contentColor = Color(0xffa4efb6),
             disabledContentColor = Color.White.copy(alpha = 0.72f)
         ),
+        contentPadding = if (compact) PaddingValues(horizontal = 4.dp) else ButtonDefaults.TextButtonContentPadding,
         modifier = modifier.heightIn(min = 48.dp).testTag("lyrics_return_current")
-    ) { Text(if (following) "跟随中" else "回到当前歌词") }
+    ) {
+        Text(
+            if (following) "跟随中" else "回到当前歌词",
+            fontSize = if (compact) 12.sp else 14.sp,
+            lineHeight = if (compact) 15.sp else 20.sp,
+            textAlign = TextAlign.Center
+        )
+    }
 }
 
 @Composable
@@ -1280,15 +1462,70 @@ private fun LyricModeSelector(
     selected: LyricDisplayMode,
     onSelected: (LyricDisplayMode) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
     inlineStatus: String? = null,
-    onInlineRetry: (() -> Unit)? = null
+    onInlineRetry: (() -> Unit)? = null,
+    retryLabel: String = "重试"
 ) {
-    val options = listOf(
-        LyricDisplayMode.ORIGINAL to "原文",
-        LyricDisplayMode.ORIGINAL_TRANSLATION to "翻译",
-        LyricDisplayMode.ORIGINAL_ROMANIZATION to "罗马音",
-        LyricDisplayMode.ALL to "全部"
-    )
+    val options = remember {
+        listOf(
+            LyricDisplayMode.ORIGINAL to "原文",
+            LyricDisplayMode.ORIGINAL_TRANSLATION to "翻译",
+            LyricDisplayMode.ORIGINAL_ROMANIZATION to "罗马音",
+            LyricDisplayMode.ALL to "全部"
+        )
+    }
+    if (compact) {
+        // Keep status and retry in view even with 200% type. Reserve a stable
+        // height so updates never move the reader's anchor under their finger.
+        val height = (34.dp * LocalDensity.current.fontScale).coerceIn(52.dp, 72.dp)
+        Row(modifier.height(height), verticalAlignment = Alignment.CenterVertically) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                Surface(
+                    onClick = { expanded = true },
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color.White.copy(alpha = 0.15f),
+                    contentColor = Color.White,
+                    modifier = Modifier.testTag("lyrics_mode_menu")
+                ) {
+                    Row(
+                        Modifier.heightIn(min = 48.dp).padding(start = 10.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(options.first { it.first == selected }.second, fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold, maxLines = 1)
+                        Icon(Icons.Default.ArrowDropDown, "切换歌词模式")
+                    }
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    options.forEach { (mode, label) ->
+                        DropdownMenuItem(
+                            text = { Text(label) },
+                            onClick = {
+                                expanded = false
+                                onSelected(mode)
+                            },
+                            modifier = Modifier.semantics { this.selected = selected == mode }
+                        )
+                    }
+                }
+            }
+            if (inlineStatus != null) {
+                Text(
+                    inlineStatus, color = Color.White.copy(alpha = 0.88f),
+                    fontSize = 12.sp, lineHeight = 15.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(start = 8.dp).testTag("lyrics_status")
+                )
+                if (onInlineRetry != null) {
+                    IconButton(onClick = onInlineRetry, modifier = Modifier.size(48.dp).testTag("lyrics_status_retry")) {
+                        Icon(Icons.Default.Refresh, retryLabel, tint = Color(0xffa4efb6))
+                    }
+                }
+            }
+        }
+        return
+    }
     Row(
         modifier.fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
@@ -1330,7 +1567,7 @@ private fun LyricModeSelector(
                     TextButton(
                         onClick = onInlineRetry,
                         colors = ButtonDefaults.textButtonColors(contentColor = Color.White)
-                    ) { Text("重试") }
+                    ) { Text(retryLabel) }
                 }
             }
         }
@@ -1373,7 +1610,8 @@ private fun FullLyricsLoadingBanner(
 @Composable
 internal fun FullLyricRow(
     line: LyricLine,
-    positionMs: Long,
+    clock: State<Long>,
+    offsetMs: Long,
     displayMode: LyricDisplayMode,
     isCurrent: Boolean,
     isBrowseSelected: Boolean,
@@ -1382,8 +1620,10 @@ internal fun FullLyricRow(
     onSeek: () -> Unit
 ) {
     val actionHeight = with(LocalDensity.current) { maxOf(48.dp, 12.sp.toDp() + 16.dp) }
-    Column(
-        Modifier.fillMaxWidth()
+    val seekTime = remember(line.timeMs) { formatDuration(line.timeMs) }
+    val actionWidth = with(LocalDensity.current) { maxOf(80.dp, 12.sp.toDp() * (0.72f * seekTime.length) + 42.dp) }
+    Layout(
+        modifier = Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(15.dp))
             .testTag("lyric_row_${line.index}")
             .clickable(onClick = onSelect)
@@ -1395,72 +1635,87 @@ internal fun FullLyricRow(
                     else -> Color.Transparent
                 }
             )
-            .padding(horizontal = 12.dp, vertical = 11.dp)
-    ) {
-        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            if (isCurrent) {
-                WordHighlightedText(
-                    line = line,
-                    positionMs = positionMs,
-                    modifier = Modifier.fillMaxWidth().testTag("lyric_original_${line.index}"),
-                    fontSizeValue = if (line.text.length > 48) 17 else 20,
-                    lineHeightValue = if (line.text.length > 48) 23 else 28,
-                    textAlign = TextAlign.Start,
-                    highlightColor = Color(0xff8ee6a3),
-                    pendingColor = Color.White.copy(alpha = 0.76f),
-                    maxLines = Int.MAX_VALUE
-                )
-            } else {
-                Text(
-                    line.text,
-                    modifier = Modifier.testTag("lyric_original_${line.index}"),
-                    fontSize = if (line.text.length > 48) 17.sp else 20.sp,
-                    lineHeight = if (line.text.length > 48) 23.sp else 28.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White.copy(alpha = if (isBrowseSelected) 0.96f else 0.76f)
-                )
-            }
-            lyricAuxiliaryLines(line, displayMode).forEachIndexed { index, auxiliary ->
-                Text(
-                    auxiliary,
-                    modifier = Modifier.testTag("lyric_aux_${line.index}_$index"),
-                    fontSize = 14.sp,
-                    lineHeight = 19.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = Color.White.copy(
-                        alpha = when {
-                            isCurrent -> 0.82f
-                            isBrowseSelected -> 0.82f
-                            else -> 0.76f
-                        }
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        content = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (isCurrent) {
+                    WordHighlightedText(
+                        line = line,
+                        clock = clock,
+                        offsetMs = offsetMs,
+                        modifier = Modifier.testTag("lyric_original_${line.index}"),
+                        fontSizeValue = if (line.text.length > 48) 17 else 20,
+                        lineHeightValue = if (line.text.length > 48) 23 else 28,
+                        textAlign = TextAlign.Start,
+                        highlightColor = Color(0xff8ee6a3),
+                        pendingColor = Color.White.copy(alpha = 0.76f),
+                        maxLines = Int.MAX_VALUE
                     )
-                )
-            }
-        }
-        Box(Modifier.fillMaxWidth().height(actionHeight), contentAlignment = Alignment.CenterEnd) {
-        if (isBrowseSelected) {
-            Surface(
-                onClick = onSeek,
-                enabled = connected,
-                shape = RoundedCornerShape(50),
-                color = Color.White.copy(alpha = 0.14f),
-                modifier = Modifier.heightIn(min = actionHeight).testTag("lyric_seek_time_${line.index}")
-                    .semantics { contentDescription = "跳转到 ${formatDuration(line.timeMs)}" }
-            ) {
-                Row(
-                    Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(Icons.Default.PlayArrow, null, Modifier.size(13.dp))
+                } else {
                     Text(
-                        formatDuration(line.timeMs),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        line.text,
+                        modifier = Modifier.testTag("lyric_original_${line.index}"),
+                        fontSize = if (line.text.length > 48) 17.sp else 20.sp,
+                        lineHeight = if (line.text.length > 48) 23.sp else 28.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = if (isBrowseSelected) 0.96f else 0.76f)
+                    )
+                }
+                remember(line, displayMode) { lyricAuxiliaryLines(line, displayMode) }.forEachIndexed { index, auxiliary ->
+                    Text(
+                        auxiliary,
+                        modifier = Modifier.testTag("lyric_aux_${line.index}_$index"),
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White.copy(
+                            alpha = when {
+                                isCurrent -> 0.82f
+                                isBrowseSelected -> 0.82f
+                                else -> 0.76f
+                            }
+                        )
                     )
                 }
             }
+            Box(Modifier.size(actionWidth, actionHeight), contentAlignment = Alignment.CenterEnd) {
+                if (isBrowseSelected) {
+                    Surface(
+                        onClick = onSeek,
+                        enabled = connected,
+                        shape = RoundedCornerShape(50),
+                        color = Color.White.copy(alpha = 0.14f),
+                        modifier = Modifier.heightIn(min = actionHeight).testTag("lyric_seek_time_${line.index}")
+                            .semantics { contentDescription = "跳转到 $seekTime" }
+                    ) {
+                        Row(
+                            Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.PlayArrow, null, Modifier.size(13.dp))
+                            Text(
+                                seekTime,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
         }
+    ) { children, constraints ->
+        // Measure both once. The target keeps the same bounds while hidden,
+        // so selecting a line cannot move it away from the user's finger.
+        val loose = constraints.copy(minWidth = 0, minHeight = 0)
+        val text = children[0].measure(loose)
+        val action = children[1].measure(loose)
+        val inline = text.width + action.width + 8.dp.roundToPx() <= constraints.maxWidth
+        val height = if (inline) maxOf(text.height, action.height) else text.height + action.height
+        layout(constraints.maxWidth, height.coerceIn(constraints.minHeight, constraints.maxHeight)) {
+            text.placeRelative(0, if (inline) (height - text.height) / 2 else 0)
+            action.placeRelative(constraints.maxWidth - action.width,
+                if (inline) (height - action.height) / 2 else text.height)
         }
     }
 }
@@ -1505,16 +1760,10 @@ private fun HistoryScreen(
     viewModel: ControllerViewModel,
     navController: NavHostController
 ) {
-    val history by viewModel.history.collectAsStateWithLifecycle()
-    // Entering an older window keeps the current scroll anchor. Returning to
-    // recent replaces the list and its state together, instead of scrolling a
-    // list whose backing window has just shrunk from 1000 to 500 rows.
-    val previousListState = remember { arrayOfNulls<LazyListState>(1) }
-    val listState = rememberSaveable(history.showingOlderWindow, saver = LazyListState.Saver) {
-        if (history.showingOlderWindow) previousListState[0] ?: LazyListState()
-        else LazyListState()
-    }
-    SideEffect { previousListState[0] = listState }
+    // Capture one immutable window for the outer panel and the lazy item provider.
+    // A delegated read inside the lazy DSL can otherwise see a newer, already-cleared
+    // window while Compose is still measuring the previous session nodes.
+    val history = viewModel.history.collectAsStateWithLifecycle().value
     var range by remember { mutableStateOf("TODAY") }
     LaunchedEffect(Unit) { viewModel.syncHistory() }
     Scaffold(
@@ -1535,7 +1784,15 @@ private fun HistoryScreen(
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding())) {
             HistoryStatusPanel(history, range, viewModel)
-            key(history.showingOlderWindow) {
+            // Empty and populated lists own disjoint prefetch slots. Keep the
+            // same list and reading anchor across all nonempty page changes.
+            key(history.sessions.isEmpty()) {
+                val listState = rememberLazyListState()
+                var wasOlder by rememberSaveable { mutableStateOf(history.showingOlderWindow) }
+                LaunchedEffect(history.showingOlderWindow) {
+                    if (wasOlder && !history.showingOlderWindow) listState.scrollToItem(0)
+                    wasOlder = history.showingOlderWindow
+                }
                 LazyColumn(
                     Modifier.weight(1f).testTag("history_list"),
                     state = listState,
@@ -1565,7 +1822,7 @@ private fun HistoryScreen(
                             Text(
                                 history.status.ifBlank { if (history.loading) "正在同步…" else "暂无历史" },
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 28.dp)
+                                modifier = Modifier.testTag("history_empty").padding(vertical = 28.dp)
                             )
                         }
                     }
@@ -2325,11 +2582,18 @@ private fun lyricStageText(value: LyricLoadingStage): String =
         LyricLoadingStage.FAILED -> "歌词获取失败"
     }
 
-private fun currentLineIndex(
+@Composable
+internal fun rememberCurrentLine(
     lines: List<LyricLine>,
-    positionMs: Long,
+    clock: State<Long>,
+    offsetMs: Long,
     serverIndex: Int
-): Int = LyricTimeline.currentLinePosition(lines, positionMs, serverIndex)
+): State<Int> {
+    val timeline = remember(lines) { LyricTimeline.LineIndex(lines) }
+    return remember(timeline, clock, offsetMs, serverIndex) {
+        derivedStateOf { timeline.position(clock.value + offsetMs, serverIndex) }
+    }
+}
 
 private fun lyricAuxiliaryLines(line: LyricLine, mode: LyricDisplayMode): List<String> =
     buildList {
@@ -2337,24 +2601,47 @@ private fun lyricAuxiliaryLines(line: LyricLine, mode: LyricDisplayMode): List<S
         if (mode.showsRomanization) line.romanization?.takeIf(String::isNotBlank)?.let(::add)
     }
 
-private fun secondaryMissingMessage(
-    lines: List<LyricLine>,
-    mode: LyricDisplayMode,
-    isFinal: Boolean
-): String? {
-    if (!isFinal || lines.isEmpty() || mode == LyricDisplayMode.ORIGINAL) return null
-    val translationMissing = mode.showsTranslation && lines.none {
-        !it.translation.isNullOrBlank()
+private data class SecondaryStatus(val text: String, val retryMode: String?, val fraction: Float?) {
+    val retryLabel get() = when (retryMode) {
+        "translation" -> "重试翻译"
+        "romanization" -> "重试罗马音"
+        else -> "重试"
     }
-    val romanizationMissing = mode.showsRomanization && lines.none {
-        !it.romanization.isNullOrBlank()
+}
+
+private fun secondaryStatus(lyrics: LyricsState, mode: LyricDisplayMode, connected: Boolean): SecondaryStatus? {
+    if (!lyrics.isFinal || lyrics.fullLines.isEmpty() || mode == LyricDisplayMode.ORIGINAL) return null
+    val messages = mutableListOf<String>()
+    var retry: String? = null
+    var progress: Float? = null
+    fun add(key: String, label: String) {
+        if (!mode.includes(key)) return
+        val state = lyrics.secondaryProgress[key]
+        if (state == null && lyrics.fullLines.any {
+            !(if (key == "translation") it.translation else it.romanization).isNullOrBlank()
+        }) return
+        if (state?.phase == SecondaryPhase.READY) return
+        messages += when {
+            state?.phase == SecondaryPhase.UNAVAILABLE -> "暂无$label"
+            !connected -> "连接后获取$label"
+            state?.phase == SecondaryPhase.FAILED -> {
+                if (retry == null) retry = key
+                "${label}加载失败"
+            }
+            state?.phase == SecondaryPhase.QUEUED -> "${label}排队中"
+            state?.phase == SecondaryPhase.RETRYING -> "正在重试$label"
+            state?.phase == SecondaryPhase.RECEIVING -> if (state.completed == state.total) {
+                "正在校验$label"
+            } else {
+                progress = state.completed.toFloat() / state.total.coerceAtLeast(1)
+                "$label ${state.completed}/${state.total} 行"
+            }
+            else -> "正在获取$label"
+        }
     }
-    return when {
-        translationMissing && romanizationMissing -> "该歌曲暂无翻译和罗马音"
-        translationMissing -> "该歌曲暂无翻译"
-        romanizationMissing -> "该歌曲暂无罗马音"
-        else -> null
-    }
+    add("translation", "翻译")
+    add("romanization", "罗马音")
+    return if (messages.isEmpty()) null else SecondaryStatus(messages.joinToString(" · "), retry, progress)
 }
 
 private fun formatDuration(milliseconds: Long): String =

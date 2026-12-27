@@ -31,8 +31,8 @@ interface BleGattTransportListener {
     )
 
     fun onReady(deviceName: String, address: String, mtu: Int)
+    /** One owned snapshot. The caller never reuses the array. */
     fun onNotification(value: ByteArray)
-    fun onNotifyActivity()
     fun onWriteResult(success: Boolean, payload: ByteArray)
 }
 
@@ -322,15 +322,14 @@ class BleGattTransport(
         characteristic: BluetoothGattCharacteristic,
         value: ByteArray?
     ) {
-        if (value == null || value.isEmpty()) return
+        if (value == null || value.isEmpty() ||
+            characteristic.uuid != ControllerUuids.STATUS_CHARACTERISTIC_UUID) return
+        // Legacy callbacks expose a mutable characteristic value. Take ownership
+        // before leaving the callback, then pass this single snapshot to media.
+        val snapshot = value.copyOf()
         handler.post {
-            if (callbackGatt !== gatt ||
-                characteristic.uuid != ControllerUuids.STATUS_CHARACTERISTIC_UUID
-            ) {
-                return@post
-            }
-            listener.onNotifyActivity()
-            listener.onNotification(value.copyOf())
+            if (callbackGatt !== gatt) return@post
+            listener.onNotification(snapshot)
         }
     }
 
@@ -440,11 +439,7 @@ class BleGattTransport(
             device.address.orEmpty()
         )
         logger("[BLE] connect name=$name address=${device.address}")
-        gatt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
-        } else {
-            device.connectGatt(appContext, false, callback)
-        }
+        gatt = device.connectGatt(appContext, false, callback, BluetoothDevice.TRANSPORT_LE)
         val expectedGatt = gatt
         val token = ++connectionToken
         handler.postDelayed({

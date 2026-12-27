@@ -56,7 +56,7 @@ import java.util.concurrent.Future
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicReference
+import com.example.playeragent.media.PlaybackReadCoordinator
 
 internal object PostControlBroadcastPolicy {
     fun shouldIncludeTrackMedia(
@@ -76,7 +76,7 @@ internal object StatusMessageDeliveryPolicy {
     }
 }
 
-class BleGattServerManager(
+class BleGattServerManager internal constructor(
     context: Context,
     private val bluetoothManager: BluetoothManager,
     private val logger: (String) -> Unit,
@@ -86,7 +86,12 @@ class BleGattServerManager(
     private val onAllClientsDisconnected: (reason: String) -> Unit = {},
     private val onControllerConnectionCountChanged: (connectedCount: Int) -> Unit = {},
     private val onPlaybackUiState: (JSONObject) -> Unit = {},
-    private val executionHub: PlayerAgentExecutionHub
+    private val executionHub: PlayerAgentExecutionHub,
+    controls: com.example.playeragent.media.PlaybackControls? = null,
+    packetSender: ((BluetoothDevice, ByteArray) -> Boolean)? = null,
+    private val secondaryTrack: () -> CurrentTrackSnapshot? = CurrentTrackRuntimeCache::publishedTrack,
+    readFast: (() -> com.example.playeragent.history.FastPlaybackSnapshot?)? = null,
+    readPlayback: (() -> JSONObject)? = null
 ) {
 
     init {
@@ -119,7 +124,8 @@ class BleGattServerManager(
         context = appContext,
         logger = logger
     )
-    private val mediaCommandExecutor = MediaCommandExecutor(
+    private val readSecondaryIdentity = readFast ?: playbackStateReader::readFastPlaybackSnapshot
+    private val mediaCommandExecutor = controls ?: MediaCommandExecutor(
         context = appContext,
         logger = logger,
         sendLine = { message -> sendStatusMessage(message) }
@@ -127,9 +133,26 @@ class BleGattServerManager(
     private val mediaFieldDumpManager = MediaFieldDumpManager(appContext)
     private val mediaFieldDumpExecutor = executionHub.maintenance
     private val mediaFieldDumpPreparing = AtomicBoolean(false)
-    private val historyExecutor = executionHub.maintenance
-    private val historyQueryPreparing = AtomicBoolean(false)
-    private val reconnectSyncExecutor = executionHub.realtime
+    private class SecondaryToken(
+        val link: Any, val generation: Long, val requestedAt: Long = SystemClock.elapsedRealtime()
+    ) {
+        var startedMs = 0L
+        @Volatile var validUntil = 0L
+        @Volatile var queued: Runnable? = null
+    }
+    private val secondary = ConcurrentHashMap<String, SecondaryToken>()
+    private val validatingPeers = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val historyGate = HistoryQueryGate(executionHub.historyQuery, SystemClock::elapsedRealtime)
+    private val playbackReads = PlaybackReadCoordinator(
+        executionHub.foregroundIO,
+        readPlayback ?: playbackStateReader::readPlaybackState,
+        failed = { logger("[PlaybackRead] failed reason=$it") },
+        copyForPeer = { JSONObject(it.toString()) },
+        measured = if (!LogConfig.DEBUG_VERBOSE_LOG) null else { revision, elapsed, callers ->
+            verboseLogger("[PlaybackRead] revision=$revision elapsedUs=${elapsed / 1000} " +
+                "callers=$callers reused=${(callers.size - 1).coerceAtLeast(0)}")
+        }
+    )
     private val commandExecutor = executionHub.realtime
     private val lyricCommandExecutor = executionHub.foregroundIO
     private val albumArtFastPathExecutor = executionHub.foregroundIO
@@ -139,6 +162,11 @@ class BleGattServerManager(
     // must never contend with MainActivity's input loop on low-end Sony
     // hardware. State transitions remain protected by the manager monitor.
     private val albumArtHandler = Handler(mediaCallbackThread.looper)
+    private val reconnectTail = ReconnectTail(
+        now = SystemClock::uptimeMillis,
+        post = { token, due, task -> albumArtHandler.postAtTime(task, token, due) },
+        cancel = { albumArtHandler.removeCallbacksAndMessages(it) }
+    )
     private val gattLifecycleHandler = Handler(Looper.getMainLooper())
     private val qqMusicArtworkListener: (String) -> Unit = { event ->
         // Start the latency-sensitive state/lyrics path before artwork recovery.
@@ -146,20 +174,14 @@ class BleGattServerManager(
         schedulePlaybackUiRefresh("qq_notification")
         albumArtHandler.post {
             retryCurrentAlbumArtAfterNotification(event)
-            wakeAutoPushFromQqNotification()
         }
     }
-    private val playbackUiRefreshInFlight = AtomicBoolean(false)
-    private val playbackUiRefreshPending = AtomicBoolean(false)
-    private val playbackUiRefreshReason = AtomicReference("initial")
-
     private var gattServer: BluetoothGattServer? = null
     private var statusCharacteristic: BluetoothGattCharacteristic? = null
     @Volatile
     private var gattServiceGeneration = 0L
     private val forcedRediscoveryGenerationByAddress = ConcurrentHashMap<String, Long>()
-    private var autoPushExecutor: ScheduledExecutorService? = null
-    private var autoPushTask: Future<*>? = null
+    @Volatile private var autoPush: PlaybackPollScheduler? = null
     private var currentWordExecutor: ScheduledExecutorService? = null
     @Volatile
     private var currentWordPushTask: Future<*>? = null
@@ -181,7 +203,8 @@ class BleGattServerManager(
             flushBufferedPlaybackState(source, snapshot, diff, reason, coalesceCount)
         }
     )
-    private val notifyQueue = BleNotifyQueue(
+    internal val notifyQueue = BleNotifyQueue(
+        packetSender = packetSender,
         serverProvider = { gattServer },
         characteristicProvider = { statusCharacteristic },
         logger = logger,
@@ -194,9 +217,17 @@ class BleGattServerManager(
     private var lastAlbumArtKey: String? = null
     @Volatile
     private var currentAlbumArtId: String? = null
-    private val albumArtRequestsInFlight = Collections.newSetFromMap(
-        ConcurrentHashMap<String, Boolean>()
-    )
+    private class ArtworkToken {
+        @Volatile var task: Runnable? = null
+    }
+
+    private fun invalidateArtwork(key: String) {
+        val token = artworkTokens.remove(key) ?: return
+        token.task?.let { executionHub.removeQueuedArtwork(it) }
+    }
+
+    private val artworkTokens: java.util.concurrent.ConcurrentMap<String, ArtworkToken> = ConcurrentHashMap()
+    private val albumArtRequestsInFlight = artworkTokens.keys
     private val albumArtRequestCompletedAtMs = ConcurrentHashMap<String, Long>()
     @Volatile
     private var pendingAlbumArt: PendingAlbumArt? = null
@@ -218,7 +249,6 @@ class BleGattServerManager(
         LinkedHashMap<String, AlbumArtCacheEntry>(ALBUM_ART_CACHE_CAPACITY * 2, 0.75f, true)
     private val encodedAlbumArtCache =
         LinkedHashMap<String, CompressedAlbumArt>(ENCODED_ART_CACHE_CAPACITY, 0.75f, true)
-    private val albumArtPreparationLocks = ConcurrentHashMap<String, Any>()
     private var encodedAlbumArtCacheBytes = 0
     @Volatile
     private var currentAlbumArtPlaybackState: JSONObject? = null
@@ -233,12 +263,30 @@ class BleGattServerManager(
     private val multiControllerCommandGate = MultiControllerCommandGate()
     private var lastAutoPushSongKey: String? = null
     private var lastAutoPushPlaying: Boolean? = null
-    @Volatile
-    private var lastAutoPushReadAtMs: Long = 0L
     private var lastPlaybackDiffSkipLogAtMs: Long = 0L
+    // A new subscription at the same address invalidates all previously queued work.
+    private val subscriptions = ConcurrentHashMap<String, Any>()
+
+    internal fun registerSubscription(device: BluetoothDevice) {
+        invalidateSubscription(device.address)
+        notifyQueue.resetLinkProfile(device.address, mtuByAddress[device.address] ?: DEFAULT_MTU)
+        subscriptions[device.address] = Any()
+        subscribedDevices[device.address] = device
+    }
+
+    internal fun invalidateSubscription(address: String) {
+        subscriptions.remove(address)?.let {
+            secondary.remove(address)
+            historyGate.invalidate(it)
+            albumArtHandler.removeCallbacksAndMessages(it)
+        }
+        reconnectSyncLastAtByAddress.remove(address)
+    }
+
     private val reconnectSyncLastAtByAddress = ConcurrentHashMap<String, Long>()
     @Volatile
     private var started = false
+    private var closed = false
     @Volatile
     private var serverState = ServerState.STOPPED
     @Volatile
@@ -263,7 +311,7 @@ class BleGattServerManager(
         PlayerNotificationListenerService.addQqMusicArtworkListener(qqMusicArtworkListener)
     }
 
-    private val callback = object : BluetoothGattServerCallback() {
+    internal val callback: BluetoothGattServerCallback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService?) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 logger("[BLE-A] service added success")
@@ -309,6 +357,7 @@ class BleGattServerManager(
                 if (hasUsableAddress) {
                     connectionRemoved = connectedDeviceAddresses.remove(address)
                     connectedDevices.remove(address)
+                    invalidateSubscription(address)
                     subscribedDevices.remove(address)
                     forcedRediscoveryGenerationByAddress.remove(address)
                     mtuByAddress.remove(address)
@@ -324,7 +373,7 @@ class BleGattServerManager(
                     albumArtTransferCoordinator.resetAddress(address)
                     albumArtRequestsInFlight
                         .filter { it.startsWith("$address|") }
-                        .forEach(albumArtRequestsInFlight::remove)
+                        .forEach(::invalidateArtwork)
                     albumArtRequestCompletedAtMs.keys
                         .filter { it.startsWith("$address|") }
                         .forEach(albumArtRequestCompletedAtMs::remove)
@@ -335,6 +384,11 @@ class BleGattServerManager(
                     logger("[BLE-A] disconnect address unavailable, clearing all notify state")
                     connectedDeviceAddresses.clear()
                     connectedDevices.clear()
+                    subscriptions.values.forEach { albumArtHandler.removeCallbacksAndMessages(it) }
+                    subscriptions.clear()
+                    secondary.clear()
+                    historyGate.clear()
+                    reconnectSyncLastAtByAddress.clear()
                     subscribedDevices.clear()
                     forcedRediscoveryGenerationByAddress.clear()
                     mtuByAddress.clear()
@@ -365,8 +419,12 @@ class BleGattServerManager(
 
         override fun onMtuChanged(device: BluetoothDevice?, mtu: Int) {
             val address = device?.address ?: return
-            mtuByAddress[address] = mtu
-            notifyQueue.updateLinkMtu(address, mtu)
+            if (mtu <= ATT_HEADER_SIZE) return
+            // Linearize publication with the final capacity check and the GATT call.
+            synchronized(notifyQueue) {
+                mtuByAddress[address] = mtu
+                notifyQueue.updateLinkMtu(address, mtu)
+            }
             val callbackKey = "$address|$mtu"
             if (shouldLogCallback(recentMtuCallbacks, callbackKey)) {
                 logger("[BLE-A] MTU changed: device=$address mtu=$mtu")
@@ -493,12 +551,13 @@ class BleGattServerManager(
                 // artwork transfer can otherwise fill Sony's L2CAP hold queue and
                 // make sendResponse() look successful locally while iOS never gets
                 // its write callback.
-                notifyQueue.onCommandWriteReceived(device?.address.orEmpty())
+                val monitorWaitUs = notifyQueue.onCommandWriteReceived(device?.address.orEmpty())
                 val responseStartMs = SystemClock.elapsedRealtime()
                 logger(
                     "[CTRL-Sony] sendResponse begin seq=$seq cmd=$command " +
                         "timeMs=${System.currentTimeMillis()}"
                 )
+                val callStart = if (monitorWaitUs != null) SystemClock.elapsedRealtimeNanos() else 0L
                 val ok = sendWriteResponse(
                     device,
                     requestId,
@@ -506,6 +565,7 @@ class BleGattServerManager(
                     offset,
                     value
                 )
+                val elapsedUs = if (monitorWaitUs != null) (SystemClock.elapsedRealtimeNanos() - callStart) / 1_000L else null
                 logger(
                     "[CTRL-Sony] sendResponse end seq=$seq cmd=$command " +
                         "costMs=${SystemClock.elapsedRealtime() - responseStartMs} ok=$ok"
@@ -514,12 +574,18 @@ class BleGattServerManager(
                     notifyQueue.onCommandResponseSent(device?.address.orEmpty())
                     recordCommandSuccess(command, device?.address)
                 }
+                if (!ok) notifyQueue.stopSecondaryPilot(device?.address.orEmpty())
+                if (monitorWaitUs != null) {
+                    RealtimeTrace.record(stage = "commandWriteResponse", commandType = command, commandSeq = commandSeq,
+                        monitorWaitUs = monitorWaitUs, gattCallUs = elapsedUs, result = if (ok) "success" else "failure")
+                }
             }
             val dispatchExecutor = when (command) {
                 "GET_LYRIC_WINDOW", "GET_FULL_LYRICS", "RETRY_TRANSFER" ->
                     lyricCommandExecutor
                 else -> commandExecutor
             }
+            val receivedLink = device?.address?.let { subscriptions[it] }
             dispatchExecutor.execute {
                 if (!started) {
                     logger("[CTRL-Sony] command dropped after close seq=$seq cmd=$command")
@@ -546,7 +612,10 @@ class BleGattServerManager(
                     return@execute
                 }
                 val dispatchResult = runCatching {
-                    handleCommand(sourceDevice, command, request, seq)
+                    if ((command in HISTORY_COMMANDS || command == "GET_LYRIC_SECONDARY") &&
+                        (receivedLink == null || subscriptions[sourceDevice.address] !== receivedLink)
+                    ) return@execute
+                    handleCommand(sourceDevice, command, request, seq, receiveElapsedMs)
                 }
                     .onFailure { exception ->
                         logger(
@@ -632,7 +701,7 @@ class BleGattServerManager(
                 value?.contentEquals(
                     BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                 ) == true -> {
-                    subscribedDevices[device.address] = device
+                    registerSubscription(device)
                     notifyFailureCountByAddress[device.address] = 0
                     lastSubscribedAtMs = SystemClock.elapsedRealtime()
                     subscribedAtByAddress[device.address] = lastSubscribedAtMs
@@ -666,6 +735,7 @@ class BleGattServerManager(
                 value?.contentEquals(
                     BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE
                 ) == true -> {
+                    invalidateSubscription(device.address)
                     subscribedDevices.remove(device.address)
                     notifyQueue.removeDevice(device.address)
                     notifyFailureCountByAddress.remove(device.address)
@@ -678,7 +748,7 @@ class BleGattServerManager(
                     connectionCommandCoordinator.remove(device.address)
                     albumArtRequestsInFlight
                         .filter { it.startsWith("${device.address}|") }
-                        .forEach(albumArtRequestsInFlight::remove)
+                        .forEach(::invalidateArtwork)
                     albumArtRequestCompletedAtMs.keys
                         .filter { it.startsWith("${device.address}|") }
                         .forEach(albumArtRequestCompletedAtMs::remove)
@@ -759,6 +829,7 @@ class BleGattServerManager(
     @SuppressLint("MissingPermission")
     @Synchronized
     fun start(): Boolean {
+        if (closed) return false
         if (started && gattServer != null) {
             logger("[BLE-A] GATT server already started; skip initialization")
             logger("[BleGattServer] already started")
@@ -833,34 +904,20 @@ class BleGattServerManager(
 
     private fun schedulePlaybackUiRefresh(reason: String) {
         if (!started) return
-        playbackUiRefreshReason.set(reason)
-        playbackUiRefreshPending.set(true)
-        if (!playbackUiRefreshInFlight.compareAndSet(false, true)) return
-        executionHub.foregroundIO.execute {
-            try {
-                do {
-                    playbackUiRefreshPending.set(false)
-                    if (!started) break
-                    val latestReason = playbackUiRefreshReason.get()
-                    val source = playbackStateReader.readPlaybackState()
-                    onPlaybackUiState(source)
-                    logger(
-                        "[PlayerUI] service refresh reason=$latestReason " +
-                            "title=${source.optString("title").take(48)}"
-                    )
-                } while (playbackUiRefreshPending.get())
-            } catch (exception: Exception) {
-                logger(
-                    "[PlayerUI] service refresh failed " +
-                        "reason=${playbackUiRefreshReason.get()} error=${exception.message}"
-                )
-            } finally {
-                playbackUiRefreshInFlight.set(false)
-                // Close the race where a request arrives after the loop's final
-                // pending check but before inFlight is cleared.
-                if (started && playbackUiRefreshPending.get()) {
-                    schedulePlaybackUiRefresh(playbackUiRefreshReason.get())
-                }
+        playbackReads.invalidate()
+        val subscriber = autoPush.takeIf { reason == "qq_notification" }
+        if (subscriber != null) {
+            subscriber.noteImmediateRead()
+            // publishAutomaticState includes the local UI. Use the same
+            // reader/key as a periodic push, before any artwork recovery.
+            requestAutomaticPlayback(subscriber, refreshUiIfUnsubscribed = true)
+            return
+        }
+        val service = gattServiceGeneration
+        playbackReads.request("ui") { snapshot ->
+            if (started && gattServiceGeneration == service) {
+                onPlaybackUiState(snapshot)
+                verboseLogger("[PlayerUI] service refresh reason=$reason")
             }
         }
     }
@@ -930,16 +987,15 @@ class BleGattServerManager(
     @SuppressLint("MissingPermission")
     @Synchronized
     fun close(reason: String) {
-        if (!started && gattServer == null) {
-            updateServerState(ServerState.STOPPED)
-            return
-        }
+        // Even a failed open owns the queue, callback thread and media reader.
+        if (closed) return
+        closed = true
         logger("[BLE-GATT] close reason=$reason")
         stopAutoPush()
         notifyQueue.shutdown(reason)
         lastAlbumArtKey = null
         currentAlbumArtId = null
-        albumArtRequestsInFlight.clear()
+        albumArtRequestsInFlight.toList().forEach(::invalidateArtwork)
         albumArtRequestCompletedAtMs.clear()
         pendingAlbumArt = null
         pendingFullLyricsRequests.clear()
@@ -955,13 +1011,17 @@ class BleGattServerManager(
         albumArtFastPathCompletionPending = false
         albumArtPendingRequests.clear()
         albumArtUnavailableProtocolIds.clear()
-        albumArtPreparationLocks.clear()
         albumArtHandler.removeCallbacksAndMessages(null)
         mediaCallbackThread.quitSafely()
         gattLifecycleHandler.removeCallbacksAndMessages(null)
         PlayerNotificationListenerService.removeQqMusicArtworkListener(qqMusicArtworkListener)
         lastAutoPushSongKey = null
         lastAutoPushPlaying = null
+        subscriptions.values.forEach { albumArtHandler.removeCallbacksAndMessages(it) }
+        subscriptions.clear()
+        secondary.clear()
+        historyGate.clear()
+        reconnectSyncLastAtByAddress.clear()
         subscribedDevices.clear()
         connectedDeviceAddresses.clear()
         connectedDevices.clear()
@@ -994,6 +1054,7 @@ class BleGattServerManager(
         } finally {
             gattServer = null
             started = false
+            playbackReads.clear()
             updateServerState(ServerState.STOPPED)
         }
     }
@@ -1019,9 +1080,6 @@ class BleGattServerManager(
                 }
             }
             encodedAlbumArtCacheBytes = encodedAlbumArtCacheBytes.coerceAtLeast(0)
-        }
-        albumArtPreparationLocks.keys.removeAll { key ->
-            currentId.isBlank() || !key.startsWith("$currentId|")
         }
         logger("[AlbumArtCache] trim level=$level keepCurrent=${currentId.isNotBlank()}")
     }
@@ -1098,6 +1156,7 @@ class BleGattServerManager(
             return false
         }
         staleAddresses.forEach { address ->
+            invalidateSubscription(address)
             subscribedDevices.remove(address)
             notifyQueue.removeDevice(address)
             connectionCommandCoordinator.remove(address)
@@ -1113,7 +1172,7 @@ class BleGattServerManager(
             lastLinkProbeAtByAddress.remove(address)
             albumArtRequestsInFlight
                 .filter { it.startsWith("$address|") }
-                .forEach(albumArtRequestsInFlight::remove)
+                .forEach(::invalidateArtwork)
             albumArtRequestCompletedAtMs.keys
                 .filter { it.startsWith("$address|") }
                 .forEach(albumArtRequestCompletedAtMs::remove)
@@ -1306,11 +1365,12 @@ class BleGattServerManager(
             now - previous >= CALLBACK_LOG_DEDUP_WINDOW_MS
     }
 
-    private fun handleCommand(
+    internal fun handleCommand(
         sourceDevice: BluetoothDevice,
         command: String,
         request: JSONObject,
-        seq: String? = null
+        seq: String?,
+        receivedAt: Long
     ) {
         val sourceAddress = sourceDevice.address
         val commandReceivedElapsedMs = SystemClock.elapsedRealtime()
@@ -1320,7 +1380,7 @@ class BleGattServerManager(
             "PREVIOUS",
             "VOLUME_UP",
             "VOLUME_DOWN" -> {
-                cancelHistoryTransfersForControl(sourceAddress, command)
+                cancelSecondaryLyricsForControl(sourceAddress, command)
                 val trackIdBeforeControl = if (command == "NEXT" || command == "PREVIOUS") {
                     currentTrackSnapshot()?.trackId.orEmpty()
                 } else {
@@ -1358,7 +1418,7 @@ class BleGattServerManager(
                     )
                     return
                 }
-                cancelHistoryTransfersForControl(sourceAddress, command)
+                cancelSecondaryLyricsForControl(sourceAddress, command)
                 val position = request.optLong("position").coerceAtLeast(0L)
                 currentWordPushEngine.resetTimeline()
                 logger("[BLE-A][Seek] position=$position")
@@ -1374,7 +1434,7 @@ class BleGattServerManager(
                     )
                     return
                 }
-                cancelHistoryTransfersForControl(sourceAddress, command)
+                cancelSecondaryLyricsForControl(sourceAddress, command)
                 val requestedVolume = request.optInt("volume")
                 val volumeStartedAtMs = SystemClock.elapsedRealtime()
                 logger("[CTRL-Sony] volume begin seq=${seq ?: "unknown"} cmd=SET_VOLUME")
@@ -1417,9 +1477,9 @@ class BleGattServerManager(
             "RETRY_TRANSFER" -> retryTransfer(sourceDevice, request)
             "GET_LYRIC_SECONDARY" -> sendLyricSecondary(sourceDevice, request)
             "GET_LYRIC_DIAGNOSTIC" -> sendLyricDiagnostic(sourceDevice, request)
-            "GET_PLAY_HISTORY_PAGE" -> sendPlayHistoryPage(sourceDevice, request)
-            "GET_PLAY_HISTORY_SINCE" -> sendPlayHistorySince(sourceDevice, request)
-            "GET_PLAY_STATS" -> sendPlayStats(sourceDevice, request)
+            "GET_PLAY_HISTORY_PAGE" -> sendPlayHistoryPage(sourceDevice, request, receivedAt)
+            "GET_PLAY_HISTORY_SINCE" -> sendPlayHistorySince(sourceDevice, request, receivedAt)
+            "GET_PLAY_STATS" -> sendPlayStats(sourceDevice, request, receivedAt)
             else -> {
                 logger("[BLE-A] unknown command: $command")
                 sendCommandError(
@@ -1433,19 +1493,14 @@ class BleGattServerManager(
         }
     }
 
-    private fun cancelHistoryTransfersForControl(sourceAddress: String, command: String) {
-        if (notifyQueue.hasJobTypeActiveOrQueued(PLAY_HISTORY_JOB_TYPE, sourceAddress) ||
-            notifyQueue.hasJobTypeActiveOrQueued(PLAY_STATS_JOB_TYPE, sourceAddress) ||
-            notifyQueue.hasJobTypeActiveOrQueued(LYRIC_SECONDARY_JOB_TYPE, sourceAddress)
-        ) {
-            logger("[HistoryBLE] cancelled reason=control command cmd=$command")
+    private fun cancelSecondaryLyricsForControl(sourceAddress: String, command: String) {
+        playbackReads.invalidate()
+        secondary.remove(sourceAddress)?.queued?.let(executionHub.secondary::remove)
+        // History has its own cursor and yields after each packet to realtime traffic.
+        if (notifyQueue.hasJobTypeActiveOrQueued(LYRIC_SECONDARY_JOB_TYPE, sourceAddress)) {
             logger("[LyricSecondary] cancelled reason=control command cmd=$command")
             notifyQueue.cancelJobTypes(
-                setOf(
-                    PLAY_HISTORY_JOB_TYPE,
-                    PLAY_STATS_JOB_TYPE,
-                    LYRIC_SECONDARY_JOB_TYPE
-                ),
+                setOf(LYRIC_SECONDARY_JOB_TYPE),
                 "control command",
                 sourceAddress
             )
@@ -1464,37 +1519,41 @@ class BleGattServerManager(
         }
         albumArtHandler.postDelayed({
             if (!started || subscribedDevices.isEmpty()) return@postDelayed
-            val source = playbackStateReader.readPlaybackState()
-            val observedTrackId = source.optString("trackId")
-            val includeTrackMedia = PostControlBroadcastPolicy.shouldIncludeTrackMedia(
-                command = command,
-                trackIdBeforeControl = trackIdBeforeControl,
-                observedTrackId = observedTrackId
-            )
-            if ((command == "NEXT" || command == "PREVIOUS") && !includeTrackMedia) {
-                logger(
-                    "[ControlHandoff] media deferred cmd=$command " +
-                        "reason=identity_unchanged"
+            playbackReads.invalidate()
+            playbackReads.request("after:$command") { snapshot ->
+                if (!started || subscribedDevices.isEmpty()) return@request
+                val source = snapshot
+                val observedTrackId = source.optString("trackId")
+                val includeTrackMedia = PostControlBroadcastPolicy.shouldIncludeTrackMedia(
+                    command = command,
+                    trackIdBeforeControl = trackIdBeforeControl,
+                    observedTrackId = observedTrackId
                 )
+                if ((command == "NEXT" || command == "PREVIOUS") && !includeTrackMedia) {
+                    logger(
+                        "[ControlHandoff] media deferred cmd=$command " +
+                            "reason=identity_unchanged"
+                    )
+                }
+                if (command == "NEXT" || command == "PREVIOUS") {
+                    val handoffTrace = observedTrackId.takeIf { it.isNotBlank() }
+                        ?.let(TrackHandoffTraceCoordinator::contextFor)
+                    RealtimeTrace.record(
+                        stage = if (includeTrackMedia) {
+                            "postControlMediaPublished"
+                        } else {
+                            "postControlMediaDeferred"
+                        },
+                        commandType = command,
+                        trackId = observedTrackId.takeIf { it.isNotBlank() },
+                        result = if (includeTrackMedia) "published" else "deferred",
+                        reason = if (includeTrackMedia) "identity_changed" else "identity_unchanged",
+                        handoffId = handoffTrace?.handoffId,
+                        triggerType = handoffTrace?.triggerType?.name
+                    )
+                }
+                publishPlaybackState(source, includeAlbumArt = includeTrackMedia)
             }
-            if (command == "NEXT" || command == "PREVIOUS") {
-                val handoffTrace = observedTrackId.takeIf { it.isNotBlank() }
-                    ?.let(TrackHandoffTraceCoordinator::contextFor)
-                RealtimeTrace.record(
-                    stage = if (includeTrackMedia) {
-                        "postControlMediaPublished"
-                    } else {
-                        "postControlMediaDeferred"
-                    },
-                    commandType = command,
-                    trackId = observedTrackId.takeIf { it.isNotBlank() },
-                    result = if (includeTrackMedia) "published" else "deferred",
-                    reason = if (includeTrackMedia) "identity_changed" else "identity_unchanged",
-                    handoffId = handoffTrace?.handoffId,
-                    triggerType = handoffTrace?.triggerType?.name
-                )
-            }
-            publishPlaybackState(source, includeAlbumArt = includeTrackMedia)
         }, delayMs)
     }
 
@@ -1572,7 +1631,7 @@ class BleGattServerManager(
         lastAlbumArtKey = null
         currentAlbumArtId = null
         currentAlbumArtPlaybackState = null
-        albumArtRequestsInFlight.clear()
+        albumArtRequestsInFlight.toList().forEach(::invalidateArtwork)
         albumArtRequestCompletedAtMs.clear()
         albumArtPendingRequests.clear()
         albumArtUnavailableProtocolIds.clear()
@@ -1615,8 +1674,10 @@ class BleGattServerManager(
     }
 
     private fun sendPlaybackState(includeAlbumArt: Boolean = false) {
-        val source = playbackStateReader.readPlaybackState()
-        publishPlaybackState(source, includeAlbumArt)
+        playbackReads.invalidate()
+        playbackReads.request("broadcast:$includeAlbumArt") { snapshot ->
+            if (started) publishPlaybackState(snapshot, includeAlbumArt)
+        }
     }
 
     private fun publishPlaybackState(source: JSONObject, includeAlbumArt: Boolean) {
@@ -1634,8 +1695,15 @@ class BleGattServerManager(
         device: BluetoothDevice,
         includeAlbumArt: Boolean = false
     ) {
-        if (!subscribedDevices.containsKey(device.address)) return
-        val source = playbackStateReader.readPlaybackState()
+        val subscription = subscriptions[device.address] ?: return
+        playbackReads.request("direct:${device.address}") { snapshot ->
+            if (started && subscriptions[device.address] === subscription) {
+                publishPlaybackStateTo(device, includeAlbumArt, snapshot)
+            }
+        }
+    }
+
+    private fun publishPlaybackStateTo(device: BluetoothDevice, includeAlbumArt: Boolean, source: JSONObject) {
         onPlaybackUiState(source)
         if (includeAlbumArt) {
             sendTrackInfoTo(device, source)
@@ -1659,8 +1727,9 @@ class BleGattServerManager(
     private fun scheduleReconnectStateSync(device: BluetoothDevice, reason: String) {
         val address = device.address ?: "unknown"
         val now = SystemClock.elapsedRealtime()
+        val subscription = subscriptions[address] ?: return
         val previous = reconnectSyncLastAtByAddress[address] ?: 0L
-        if (now - previous < RECONNECT_SYNC_COOLDOWN_MS) {
+        if (previous != 0L && now - previous < RECONNECT_SYNC_COOLDOWN_MS) {
             logger(
                 "[ReconnectSync] skip reason=cooldown device=$address " +
                     "ageMs=${now - previous}"
@@ -1668,12 +1737,13 @@ class BleGattServerManager(
             return
         }
         reconnectSyncLastAtByAddress[address] = now
-        reconnectSyncExecutor.execute {
-            performReconnectStateSync(address, reason)
+        playbackReads.request("reconnect:$address") { snapshot ->
+            performReconnectStateSync(address, reason, subscription, snapshot)
         }
     }
 
-    private fun performReconnectStateSync(address: String, reason: String) {
+    private fun performReconnectStateSync(address: String, reason: String, subscription: Any, source: JSONObject) {
+        if (subscriptions[address] !== subscription) return
         val startedAt = SystemClock.elapsedRealtime()
         logger("[ReconnectSync] start reason=$reason device=$address")
         try {
@@ -1681,7 +1751,8 @@ class BleGattServerManager(
                 logger("[ReconnectSync] skipped device=$address reason=not_subscribed")
                 return
             }
-            val source = playbackStateReader.readPlaybackState()
+            val generation = CurrentTrackRuntimeCache.currentGeneration()
+            if (subscriptions[address] !== subscription) return
             onPlaybackUiState(source)
             sendTrackInfoTo(device, source)
             val sentPlayback = sendCompactPlaybackStateTo(device, source)
@@ -1696,8 +1767,26 @@ class BleGattServerManager(
                     "reason=wait_for_playbackState_baseline " +
                     "delayMs=$RECONNECT_SYNC_CURRENT_WORD_DELAY_MS"
             )
-            SystemClock.sleep(RECONNECT_SYNC_CURRENT_WORD_DELAY_MS)
+            val baseline = source
+            val trackId = buildAlbumArtProtocolId(baseline)
+            val posted = reconnectTail.schedule(subscription, valid = {
+                val track = CurrentTrackRuntimeCache.trackSnapshot()
+                val valid = started && subscriptions[address] === subscription &&
+                    track?.currentTrackGeneration == generation &&
+                    track.trackId.take(ALBUM_ART_ID_HASH_BYTES) == trackId
+                verboseLogger("[ReconnectSync] due elapsedMs=${SystemClock.elapsedRealtime() - startedAt} valid=$valid")
+                valid
+            }) {
+                finishReconnectSync(device, baseline, startedAt)
+            }
+            if (!posted) logger("[ReconnectSync] failed reason=handler_closed")
+        } catch (exception: Exception) {
+            logger("[ReconnectSync] failed reason=$exception")
+        }
+    }
 
+    private fun finishReconnectSync(device: BluetoothDevice, source: JSONObject, startedAt: Long) {
+        try {
             val currentWord = currentWordPushEngine.pushCurrentWord(
                 reason = "reconnect_sync",
                 force = true
@@ -2102,7 +2191,7 @@ class BleGattServerManager(
 
     @Synchronized
     private fun startAutoPush() {
-        if (autoPushExecutor != null) {
+        if (autoPush != null) {
             return
         }
 
@@ -2111,19 +2200,13 @@ class BleGattServerManager(
         currentWordPushEngine.reset()
         playbackStateBuffer.reset()
         startCurrentWordPush()
-        autoPushExecutor = executionHub.scheduled
-        autoPushTask = executionHub.scheduled.scheduleAtFixedRate(
-            {
-                val now = SystemClock.elapsedRealtime()
-                val interval = autoPushPollIntervalMs(lastAutoPushPlaying)
-                if (now - lastAutoPushReadAtMs >= interval) {
-                    pushPlaybackStateAutomatically()
-                }
-            },
-            0L,
-            AUTO_PUSH_INTERVAL_MS,
-            TimeUnit.MILLISECONDS
+        val polls = PlaybackPollScheduler(
+            now = SystemClock::elapsedRealtime,
+            schedule = { work, delay -> executionHub.scheduled.schedule(work, delay, TimeUnit.MILLISECONDS) },
+            poll = ::pushPlaybackStateAutomatically
         )
+        autoPush = polls
+        polls.start()
     }
 
     @Synchronized
@@ -2135,39 +2218,43 @@ class BleGattServerManager(
 
     @Synchronized
     private fun stopAutoPush() {
-        if (autoPushExecutor == null) return
-        autoPushTask?.cancel(false)
-        autoPushTask = null
-        autoPushExecutor = null
+        val polls = autoPush ?: return
+        autoPush = null
+        polls.stop()
         stopCurrentWordPush()
         playbackStateBuffer.reset()
         CurrentTrackRuntimeCache.resetPlaybackDiffState()
         currentWordPushEngine.logMetrics()
-        lastAutoPushReadAtMs = 0L
         logger("[BLE-A][AutoPush] stopped")
     }
 
-    @Synchronized
-    private fun wakeAutoPushFromQqNotification() {
-        val executor = autoPushExecutor ?: return
-        runCatching {
-            executor.execute {
-                pushPlaybackStateAutomatically()
-            }
-        }.onFailure {
-            transientLogger("[BLE-A][AutoPush] notification wake skipped")
-        }
-    }
-
-    private fun pushPlaybackStateAutomatically() {
+    private fun pushPlaybackStateAutomatically(polls: PlaybackPollScheduler) {
+        if (autoPush !== polls) return
         if (subscribedDevices.isEmpty()) {
             stopAutoPushIfUnused()
             return
         }
+        requestAutomaticPlayback(polls)
+    }
 
+    private fun requestAutomaticPlayback(
+        polls: PlaybackPollScheduler,
+        refreshUiIfUnsubscribed: Boolean = false
+    ) {
+        val service = gattServiceGeneration
+        playbackReads.request("auto") { snapshot ->
+            if (!started || service != gattServiceGeneration) return@request
+            if (polls === autoPush && subscribedDevices.isNotEmpty()) {
+                polls.updatePlaying(snapshot.opt("playing") as? Boolean)
+                publishAutomaticState(snapshot)
+            } else if (refreshUiIfUnsubscribed) {
+                onPlaybackUiState(snapshot)
+            }
+        }
+    }
+
+    private fun publishAutomaticState(source: JSONObject) {
         try {
-            lastAutoPushReadAtMs = SystemClock.elapsedRealtime()
-            val source = playbackStateReader.readPlaybackState()
             onPlaybackUiState(source)
             val songChanged = logAutoPushStateChanges(source)
             val snapshot = CurrentTrackRuntimeCache.buildPlaybackStateSnapshot(
@@ -2374,6 +2461,10 @@ class BleGattServerManager(
         if (songChanged) {
             val oldSongKey = lastAutoPushSongKey.orEmpty()
             lastAutoPushSongKey = songKey
+            val generation = CurrentTrackRuntimeCache.publishedTrack()?.currentTrackGeneration
+            secondary.forEach { (address, token) ->
+                if (token.generation != generation) secondary.remove(address, token)
+            }
             notifyQueue.onMediaGenerationChanged()
             currentWordPushEngine.observeGeneration(
                 CurrentTrackRuntimeCache.currentGeneration()
@@ -2754,7 +2845,7 @@ class BleGattServerManager(
         currentAlbumArtId = null
         currentAlbumArtPlaybackState = null
         pendingAlbumArt = null
-        albumArtRequestsInFlight.clear()
+        albumArtRequestsInFlight.toList().forEach(::invalidateArtwork)
         albumArtRequestCompletedAtMs.clear()
         albumArtPendingRequests.clear()
         albumArtSourceRetryCounts.clear()
@@ -2802,7 +2893,7 @@ class BleGattServerManager(
             .filter { requestKey ->
                 requestKey.substringAfter('|').substringBefore('|') != protocolId
             }
-            .forEach(albumArtRequestsInFlight::remove)
+            .forEach(::invalidateArtwork)
         albumArtRequestCompletedAtMs.keys
             .filter { requestKey ->
                 requestKey.substringAfter('|').substringBefore('|') != protocolId
@@ -3263,7 +3354,7 @@ class BleGattServerManager(
             .toList()
         pending.forEach { request ->
             albumArtPendingRequests.remove(request.requestKey)
-            albumArtRequestsInFlight.remove(request.requestKey)
+            invalidateArtwork(request.requestKey)
             sendAlbumArtUnavailable(
                 device = request.device,
                 protocolId = request.protocolId,
@@ -3334,7 +3425,7 @@ class BleGattServerManager(
             )
             return
         }
-        if (!albumArtRequestsInFlight.add(requestKey)) {
+        if (artworkTokens.putIfAbsent(requestKey, ArtworkToken()) != null) {
             logger(
                 "[AlbumArt] skip in-flight duplicate id=$protocolId " +
                     "quality=${quality.wireValue}"
@@ -3368,7 +3459,7 @@ class BleGattServerManager(
         logger("[AlbumArtDebug] id=$protocolId")
 
         if (!subscribedDevices.containsKey(device.address)) {
-            albumArtRequestsInFlight.remove(requestKey)
+            invalidateArtwork(requestKey)
             logger("[AlbumArt] request failed: controller no longer subscribed")
             logger("[AlbumArtDebug] unavailable reason=controller unsubscribed")
             return
@@ -3437,37 +3528,95 @@ class BleGattServerManager(
         // ReactiveMediaController's generation remains an internal task fence
         // and can have a different offset after a service restart.
         val artworkGeneration = mediaWireGeneration(protocolId)
-        val encodeStartedAtMs = SystemClock.elapsedRealtime()
-        RealtimeTrace.record(
-            stage = "previewEncodeStart",
-            monoMs = encodeStartedAtMs,
-            trackId = protocolId,
-            generation = artworkGeneration,
-            payloadType = quality.wireValue,
-            result = "started"
-        )
-        val preparation = prepareAlbumArt(
-            bitmap = bitmap,
-            deviceMaximumPayload = maximumPayload,
-            protocolId = protocolId,
-            quality = quality,
-            binaryTransport = useBinaryAlbumArt,
-            wireGeneration = artworkGeneration
-        )
-        val encodeEndedAtMs = SystemClock.elapsedRealtime()
-        RealtimeTrace.record(
-            stage = "previewEncodeEnd",
-            monoMs = encodeEndedAtMs,
-            trackId = protocolId,
-            generation = artworkGeneration,
-            payloadType = quality.wireValue,
-            processingMs = (encodeEndedAtMs - encodeStartedAtMs).coerceAtLeast(0L),
-            result = if (preparation.prepared != null) "success" else "failure",
-            reason = if (preparation.prepared != null) null else "encode_failed"
-        )
+        val token = artworkTokens[requestKey] ?: return
+        fun stillCurrent() = started && artworkTokens[requestKey] === token &&
+            currentAlbumArtId == protocolId && subscribedDevices.containsKey(device.address) &&
+            mediaWireGeneration(protocolId) == artworkGeneration
+
+        fun fail(reason: String) {
+            synchronized(this) {
+                if (stillCurrent()) sendAlbumArtUnavailable(device, protocolId, quality, reason = reason)
+                artworkTokens.remove(requestKey, token)
+            }
+        }
+
+        val queuedAtMs = SystemClock.elapsedRealtime()
+        val task = Runnable {
+            token.task = null
+            try {
+                if (!stillCurrent()) {
+                    artworkTokens.remove(requestKey, token)
+                    return@Runnable
+                }
+                val encodeStartedAtMs = SystemClock.elapsedRealtime()
+                RealtimeTrace.record(
+                    stage = "previewEncodeStart",
+                    monoMs = encodeStartedAtMs,
+                    queueWaitMs = (encodeStartedAtMs - queuedAtMs).coerceAtLeast(0L),
+                    trackId = protocolId,
+                    generation = artworkGeneration,
+                    payloadType = quality.wireValue,
+                    result = "started"
+                )
+                val preparation = prepareAlbumArt(
+                    bitmap = bitmap,
+                    deviceMaximumPayload = maximumPayload,
+                    protocolId = protocolId,
+                    quality = quality,
+                    binaryTransport = useBinaryAlbumArt,
+                    wireGeneration = artworkGeneration,
+                    stillCurrent = ::stillCurrent
+                )
+                val encodeEndedAtMs = SystemClock.elapsedRealtime()
+                RealtimeTrace.record(
+                    stage = "previewEncodeEnd",
+                    monoMs = encodeEndedAtMs,
+                    trackId = protocolId,
+                    generation = artworkGeneration,
+                    payloadType = quality.wireValue,
+                    processingMs = (encodeEndedAtMs - encodeStartedAtMs).coerceAtLeast(0L),
+                    result = if (preparation.prepared != null) "success" else "failure",
+                    reason = if (preparation.prepared != null) null else "encode_failed"
+                )
+                synchronized(this) {
+                    if (stillCurrent()) {
+                        publishPreparedArtwork(device, protocolId, quality, requestKey, token,
+                            bitmap, selectedSource, playbackState, useBinaryAlbumArt,
+                            artworkGeneration, preparation)
+                    } else {
+                        artworkTokens.remove(requestKey, token)
+                    }
+                }
+            } catch (error: Exception) {
+                logger("[AlbumArt] preparation failed id=$protocolId reason=$error")
+                fail("compress failed")
+            }
+        }
+        try {
+            token.task = task
+            executionHub.artwork.execute(task)
+            if (!stillCurrent()) executionHub.removeQueuedArtwork(task)
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            fail("encoder busy")
+        }
+    }
+
+    private fun publishPreparedArtwork(
+        device: BluetoothDevice,
+        protocolId: String,
+        quality: AlbumArtQuality,
+        requestKey: String,
+        token: ArtworkToken,
+        bitmap: Bitmap,
+        selectedSource: String,
+        playbackState: JSONObject?,
+        useBinaryAlbumArt: Boolean,
+        artworkGeneration: Long,
+        preparation: AlbumArtPreparation
+    ) {
         val preparedAlbumArt = preparation.prepared
         if (preparedAlbumArt == null) {
-            albumArtRequestsInFlight.remove(requestKey)
+            artworkTokens.remove(requestKey, token)
             if (preparation.compressionFailed) {
                 logger("[AlbumArt][BLE] unavailable")
                 sendAlbumArtUnavailable(
@@ -3576,10 +3725,10 @@ class BleGattServerManager(
                 AlbumArtQuality.FULL -> ALBUM_ART_FULL_MAX_SEND_MS
             },
             shouldCancel = {
-                currentAlbumArtId != protocolId
+                currentAlbumArtId != protocolId || artworkTokens[requestKey] !== token
             },
             onComplete = {
-                albumArtRequestsInFlight.remove(requestKey)
+                if (!artworkTokens.remove(requestKey, token)) return@enqueueLongJob
                 albumArtRequestCompletedAtMs[requestKey] = SystemClock.elapsedRealtime()
                 val costMs = SystemClock.elapsedRealtime() - startAt
                 RealtimeTrace.record(
@@ -3626,7 +3775,7 @@ class BleGattServerManager(
                 )
             },
             onFailure = {
-                albumArtRequestsInFlight.remove(requestKey)
+                if (!artworkTokens.remove(requestKey, token)) return@enqueueLongJob
                 sendMediaLoadState(
                     device, "artwork", "failed", "transfer_failed", true,
                     protocolId, artworkGeneration
@@ -3651,7 +3800,8 @@ class BleGattServerManager(
         protocolId: String,
         quality: AlbumArtQuality,
         binaryTransport: Boolean,
-        wireGeneration: Long
+        wireGeneration: Long,
+        stillCurrent: () -> Boolean
     ): AlbumArtPreparation {
         val encodedCacheKey = listOf(
             protocolId,
@@ -3660,29 +3810,6 @@ class BleGattServerManager(
             bitmap.height,
             bitmap.generationId
         ).joinToString("|")
-        val preparationLock = albumArtPreparationLocks.getOrPut(encodedCacheKey) { Any() }
-        return synchronized(preparationLock) {
-            prepareAlbumArtLocked(
-                bitmap = bitmap,
-                deviceMaximumPayload = deviceMaximumPayload,
-                protocolId = protocolId,
-                quality = quality,
-                binaryTransport = binaryTransport,
-                encodedCacheKey = encodedCacheKey,
-                wireGeneration = wireGeneration
-            )
-        }
-    }
-
-    private fun prepareAlbumArtLocked(
-        bitmap: Bitmap,
-        deviceMaximumPayload: Int,
-        protocolId: String,
-        quality: AlbumArtQuality,
-        binaryTransport: Boolean,
-        encodedCacheKey: String,
-        wireGeneration: Long
-    ): AlbumArtPreparation {
         getEncodedAlbumArt(encodedCacheKey)?.let { cached ->
             val cachedPackets = if (binaryTransport) {
                 buildBinaryAlbumArtPackets(
@@ -3754,6 +3881,7 @@ class BleGattServerManager(
         var minCandidateScale = Int.MAX_VALUE
 
         attempts.forEachIndexed { index, attempt ->
+            if (!stillCurrent()) return AlbumArtPreparation()
             if (index > 0) {
                 if (quality == AlbumArtQuality.PREVIEW || quality == AlbumArtQuality.HQ) {
                     val prefix = if (binaryTransport) {
@@ -3787,7 +3915,16 @@ class BleGattServerManager(
                 }
                 return AlbumArtPreparation(compressionFailed = true)
             }
+            if (!stillCurrent()) return AlbumArtPreparation()
             minCandidateScale = minOf(minCandidateScale, minOf(compressed.width, compressed.height))
+            if (compressed.bytes.size > attempt.maximumBytes) {
+                if (compressed.bytes.size < bestBytes) {
+                    bestBytes = compressed.bytes.size
+                    bestChunks = estimateAlbumArtChunks(binaryTransport, deviceMaximumPayload, bestBytes)
+                }
+                logger("[AlbumArt] candidate bytes=${compressed.bytes.size} accepted=false reason=bytes_exceed")
+                return@forEachIndexed
+            }
             val packets = if (binaryTransport) {
                 buildBinaryAlbumArtPackets(
                     deviceMaximumPayload = deviceMaximumPayload,
@@ -3857,6 +3994,7 @@ class BleGattServerManager(
             if (compressed.bytes.size <= attempt.maximumBytes &&
                 packets.totalChunks <= maximumChunks
             ) {
+                if (!stillCurrent()) return AlbumArtPreparation()
                 putEncodedAlbumArt(encodedCacheKey, compressed)
                 if (quality == AlbumArtQuality.PREVIEW || quality == AlbumArtQuality.HQ) {
                     val prefix = if (binaryTransport) {
@@ -4671,7 +4809,7 @@ class BleGattServerManager(
         )
     }
 
-    private fun sendPlayHistoryPage(device: BluetoothDevice, request: JSONObject) {
+    private fun sendPlayHistoryPage(device: BluetoothDevice, request: JSONObject, receivedAt: Long) {
         val requestId = request.optString("requestId").ifBlank {
             "history-${System.currentTimeMillis()}"
         }
@@ -4684,7 +4822,7 @@ class BleGattServerManager(
         }
         val limit = request.optInt("limit", DEFAULT_HISTORY_PAGE_LIMIT)
             .coerceIn(1, MAX_HISTORY_PAGE_LIMIT)
-        executeHistoryQuery(device, requestId, PLAY_HISTORY_JOB_TYPE, "playHistoryPage") {
+        executeHistoryQuery(device, receivedAt, requestId, PLAY_HISTORY_JOB_TYPE, "playHistoryPage") {
             val startedAtMs = SystemClock.elapsedRealtime()
             val rowsWithLookahead = PlaybackHistoryRepository(appContext)
                 .getRecentSessions(beforeSessionId, limit + 1)
@@ -4702,14 +4840,14 @@ class BleGattServerManager(
         }
     }
 
-    private fun sendPlayHistorySince(device: BluetoothDevice, request: JSONObject) {
+    private fun sendPlayHistorySince(device: BluetoothDevice, request: JSONObject, receivedAt: Long) {
         val requestId = request.optString("requestId").ifBlank {
             "history-since-${System.currentTimeMillis()}"
         }
         val afterSessionId = request.optLong("afterSessionId", 0L).coerceAtLeast(0L)
         val limit = request.optInt("limit", DEFAULT_HISTORY_PAGE_LIMIT)
             .coerceIn(1, MAX_HISTORY_PAGE_LIMIT)
-        executeHistoryQuery(device, requestId, PLAY_HISTORY_JOB_TYPE, "playHistorySince") {
+        executeHistoryQuery(device, receivedAt, requestId, PLAY_HISTORY_JOB_TYPE, "playHistorySince") {
             val startedAtMs = SystemClock.elapsedRealtime()
             val rowsWithLookahead = PlaybackHistoryRepository(appContext)
                 .getSessionsAfterId(afterSessionId, limit + 1)
@@ -4727,17 +4865,17 @@ class BleGattServerManager(
         }
     }
 
-    private fun sendPlayStats(device: BluetoothDevice, request: JSONObject) {
+    private fun sendPlayStats(device: BluetoothDevice, request: JSONObject, receivedAt: Long) {
         val requestId = request.optString("requestId").ifBlank {
             "stats-${System.currentTimeMillis()}"
         }
         val rangeValue = request.optString("range", StatsRange.WEEK.name)
         val range = runCatching { StatsRange.valueOf(rangeValue.uppercase()) }.getOrNull()
         if (range == null) {
-            sendHistoryError(device, requestId, "playStats", "invalid range=$rangeValue")
+            sendHistoryError(subscriptions[device.address] ?: return, device, requestId, "playStats", "invalid range=$rangeValue")
             return
         }
-        executeHistoryQuery(device, requestId, PLAY_STATS_JOB_TYPE, "playStats") {
+        executeHistoryQuery(device, receivedAt, requestId, PLAY_STATS_JOB_TYPE, "playStats") {
             val startedAtMs = SystemClock.elapsedRealtime()
             val stats = PlaybackHistoryRepository(appContext).stats(range)
             logger(
@@ -4748,175 +4886,103 @@ class BleGattServerManager(
         }
     }
 
-    private fun executeHistoryQuery(
+    internal fun executeHistoryQuery(
         device: BluetoothDevice,
+        receivedAt: Long,
         requestId: String,
         jobType: String,
         responseType: String,
         buildPayload: () -> JSONObject
     ) {
-        if (!subscribedDevices.containsKey(device.address)) {
-            logger("[HistoryBLE] request skipped requestId=$requestId reason=no subscriber")
-            return
-        }
-        if (!historyQueryPreparing.compareAndSet(false, true)) {
-            logger("[HistoryBLE] request busy requestId=$requestId")
-            sendHistoryError(device, requestId, responseType, "history query already active")
-            return
-        }
-        logger("[HistoryBLE] request type=$responseType requestId=$requestId")
-        historyExecutor.execute {
-            try {
-                logger("[HistoryBLE] query start requestId=$requestId")
-                enqueueHistoryPayload(device, jobType, responseType, requestId, buildPayload())
-            } catch (throwable: Throwable) {
-                logger("[HistoryBLE] failed requestId=$requestId reason=${throwable.message}")
-                sendHistoryError(
-                    device,
-                    requestId,
-                    responseType,
-                    throwable.message ?: "query failed"
-                )
-            } finally {
-                historyQueryPreparing.set(false)
+        val link = subscriptions[device.address] ?: return
+        fun valid() = subscriptions[device.address] === link && subscribedDevices.containsKey(device.address)
+        if (!valid()) return
+        historyGate.submit(link, requestId, responseType, receivedAt, reject = { reason ->
+            sendHistoryError(link, device, requestId, responseType, reason)
+        }) { ticket ->
+            if (!valid()) return@submit ticket.finish()
+            val result = try {
+                buildPayload()
+            } catch (busy: android.database.sqlite.SQLiteDatabaseLockedException) {
+                logger("[HistoryBLE] dbBusy=true responseType=$responseType")
+                throw busy
             }
-        }
-    }
-
-    private fun enqueueHistoryPayload(
-        device: BluetoothDevice,
-        jobType: String,
-        responseType: String,
-        requestId: String,
-        payload: JSONObject
-    ) {
-        val bytes = payload.toString().toByteArray(Charsets.UTF_8)
-        logger("[HistoryBLE] payload bytes=${bytes.size} requestId=$requestId")
-        val maximumPayload = maximumPayloadFor(device)
-        if (bytes.size <= maximumPayload) {
-            notifyQueue.enqueueShort(
-                device = device,
-                type = responseType,
-                value = bytes,
-                delayAfterMs = HISTORY_NOTIFICATION_DELAY_MS
-            )
-            logger("[HistoryBLE] send end requestId=$requestId chunks=0")
-            return
-        }
-        val rawChunkSize = chooseHistoryChunkSize(maximumPayload, requestId)
-        if (rawChunkSize <= 0) {
-            sendHistoryError(device, requestId, responseType, "MTU too small")
-            return
-        }
-        val totalChunks = (bytes.size + rawChunkSize - 1) / rawChunkSize
-        val packets = mutableListOf<BleNotifyQueue.Packet>()
-        val start = JSONObject()
-            .put("type", "historyPayloadStart")
-            .put("requestId", requestId)
-            .put("responseType", responseType)
-            .put("size", bytes.size)
-            .put("chunks", totalChunks)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        if (start.size > maximumPayload) {
-            sendHistoryError(device, requestId, responseType, "start packet exceeds MTU")
-            return
-        }
-        packets += BleNotifyQueue.Packet(
-            type = "historyPayloadStart",
-            value = start,
-            delayAfterMs = HISTORY_NOTIFICATION_DELAY_MS
-        )
-        for (index in 0 until totalChunks) {
-            val from = index * rawChunkSize
-            val to = minOf(from + rawChunkSize, bytes.size)
-            val chunk = JSONObject()
-                .put("type", "historyPayloadChunk")
-                .put("requestId", requestId)
-                .put("index", index)
-                .put(
-                    "data",
-                    Base64.encodeToString(bytes.copyOfRange(from, to), Base64.NO_WRAP)
-                )
-                .toString()
-                .toByteArray(Charsets.UTF_8)
-            if (chunk.size > maximumPayload) {
-                sendHistoryError(device, requestId, responseType, "chunk $index exceeds MTU")
-                return
+            val queried = SystemClock.elapsedRealtime()
+            val bytes = result.toString().toByteArray()
+            if (!valid() || !ticket.current()) return@submit ticket.finish()
+            val prepared = SystemClock.elapsedRealtime()
+            val deadline = receivedAt + HISTORY_MAX_SEND_MS
+            check(prepared < deadline) { "history query expired" }
+            fun send(retry: Boolean) {
+                if (!valid() || !ticket.current()) return ticket.finish()
+                val cap = maximumPayloadFor(device)
+                val frames = checkNotNull(HistoryPacketizer.frames(requestId, responseType, bytes, cap)) {
+                    "MTU too small"
+                }
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                check(remaining > 0) { "history preparation expired" }
+                logger("[HistoryBLE] requestId=$requestId waitMs=${ticket.queuedMs} " +
+                    "queryMs=${queried - receivedAt - ticket.queuedMs} prepareMs=${SystemClock.elapsedRealtime() - queried} " +
+                    "bytes=${bytes.size} packets=${frames.size}")
+                val submitted = AtomicBoolean()
+                val replan = AtomicBoolean()
+                val cancel = {
+                    val smaller = maximumPayloadFor(device) < cap
+                    if (smaller && !submitted.get() && !retry) replan.set(true)
+                    !valid() || smaller || SystemClock.elapsedRealtime() >= deadline
+                }
+                fun failed() {
+                    if (!ticket.current()) return
+                    if (replan.get() && valid()) {
+                        try {
+                            executionHub.historyQuery.execute {
+                                runCatching { send(true) }.onFailure {
+                                    sendHistoryError(link, device, requestId, responseType, "repack failed")
+                                    ticket.finish()
+                                }
+                            }
+                            return
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            // Fall through to the normal transport failure path.
+                        }
+                    }
+                    if (started) sendHistoryError(link, device, requestId, responseType, "transfer interrupted")
+                    ticket.finish()
+                }
+                val complete = {
+                    logger("[HistoryBLE] send end requestId=$requestId elapsedMs=${SystemClock.elapsedRealtime() - receivedAt}")
+                    ticket.finish()
+                }
+                if (frames.size == 1) {
+                    notifyQueue.enqueueShort(device, responseType, bytes, HISTORY_NOTIFICATION_DELAY_MS,
+                        firstSubmission = submitted, shouldCancel = cancel, onComplete = complete, onFailure = ::failed)
+                } else {
+                    notifyQueue.enqueueLongJob(jobType, device, frames, maxSendDurationMs = remaining,
+                        firstSubmission = submitted, shouldCancel = cancel, onComplete = complete, onFailure = ::failed)
+                }
             }
-            packets += BleNotifyQueue.Packet(
-                type = "historyPayloadChunk",
-                value = chunk,
-                delayAfterMs = HISTORY_NOTIFICATION_DELAY_MS
-            )
+            send(false)
         }
-        val end = JSONObject()
-            .put("type", "historyPayloadEnd")
-            .put("requestId", requestId)
-            .put("responseType", responseType)
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        if (end.size > maximumPayload) {
-            sendHistoryError(device, requestId, responseType, "end packet exceeds MTU")
-            return
-        }
-        packets += BleNotifyQueue.Packet(
-            type = "historyPayloadEnd",
-            value = end,
-            delayAfterMs = HISTORY_NOTIFICATION_DELAY_MS
-        )
-        logger("[HistoryBLE] send start requestId=$requestId chunks=$totalChunks")
-        notifyQueue.enqueueLongJob(
-            type = jobType,
-            device = device,
-            packets = packets,
-            maxSendDurationMs = HISTORY_MAX_SEND_MS,
-            onComplete = {
-                logger("[HistoryBLE] send end requestId=$requestId chunks=$totalChunks")
-            },
-            onFailure = {
-                logger("[HistoryBLE] failed requestId=$requestId reason=transport failed")
-            }
-        )
-    }
-
-    private fun chooseHistoryChunkSize(maximumPayload: Int, requestId: String): Int {
-        for (candidate in MAX_HISTORY_CHUNK_RAW_BYTES downTo 1) {
-            val sample = JSONObject()
-                .put("type", "historyPayloadChunk")
-                .put("requestId", requestId)
-                .put("index", 9999)
-                .put("data", Base64.encodeToString(ByteArray(candidate), Base64.NO_WRAP))
-                .toString()
-                .toByteArray(Charsets.UTF_8)
-            if (sample.size <= maximumPayload) {
-                return candidate
-            }
-        }
-        return 0
     }
 
     private fun sendHistoryError(
+        subscription: Any,
         device: BluetoothDevice,
         requestId: String,
         responseType: String,
         message: String
     ) {
-        if (!subscribedDevices.containsKey(device.address)) return
-        val value = JSONObject()
-            .put("type", "playHistoryError")
-            .put("requestId", requestId)
-            .put("responseType", responseType)
-            .put("message", message.take(MAX_HISTORY_ERROR_CHARS))
-            .toString()
-            .toByteArray(Charsets.UTF_8)
-        if (value.size > maximumPayloadFor(device)) {
+        if (subscriptions[device.address] !== subscription) return
+        val value = HistoryPacketizer.error(requestId, responseType, message, maximumPayloadFor(device))
+        if (value == null) {
             logger("[HistoryBLE] error packet exceeds MTU")
             return
         }
         notifyQueue.enqueueShort(
             device = device,
             type = "playHistoryError",
+            historyKey = HistoryResponseKey(subscription, requestId),
+            shouldCancel = { subscriptions[device.address] !== subscription },
             value = value,
             delayAfterMs = HISTORY_NOTIFICATION_DELAY_MS
         )
@@ -6313,40 +6379,89 @@ class BleGattServerManager(
     }
 
     private fun sendLyricSecondary(device: BluetoothDevice, request: JSONObject) {
-        if (!subscribedDevices.containsKey(device.address)) {
-            logger("[LyricSecondary] send skipped: controller unsubscribed")
-            return
-        }
+        val address = device.address
+        val link = subscriptions[address] ?: return
+        val track = secondaryTrack()
         val mode = request.optString("mode")
+        val token = SecondaryToken(link, track?.currentTrackGeneration ?: 0L)
+        secondary.put(address, token)?.queued?.let(executionHub.secondary::remove)
+        fun submit() {
+            if (secondary[address] !== token) return
+            val task = Runnable {
+                if (secondary[address] !== token) return@Runnable
+                try {
+                    prepareSecondary(device, request, token)
+                } catch (e: Exception) {
+                    sendLyricSecondaryUnavailable(token, device, request.optString("trackId"), mode, "prepare failed")
+                }
+            }
+            token.queued = task
+            try {
+                executionHub.secondary.execute(task)
+            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                sendLyricSecondaryUnavailable(token, device, request.optString("trackId"), mode, "busy")
+            }
+        }
+        if (track == null || track.lyricLines.isEmpty() ||
+            System.currentTimeMillis() - track.lastUpdatedAtMs !in 0..2_000L
+        ) {
+            val waiting = AtomicBoolean(true)
+            executionHub.scheduled.schedule({
+                if (waiting.compareAndSet(true, false)) {
+                    sendLyricSecondaryUnavailable(token, device, request.optString("trackId"), mode, "read timeout")
+                }
+            }, 2200L, TimeUnit.MILLISECONDS)
+            playbackReads.request("secondary:$address:$mode") {
+                if (waiting.compareAndSet(true, false)) submit()
+            }
+        } else submit()
+    }
+
+    private fun prepareSecondary(
+        device: BluetoothDevice, request: JSONObject, token: SecondaryToken, repacked: Boolean = false
+    ) {
+        val preparingAt = SystemClock.elapsedRealtime()
+        val address = device.address
+        val mode = request.optString("mode")
+        val track = secondaryTrack()
+        if (track == null) return sendLyricSecondaryUnavailable(
+            token, device, request.optString("trackId"), mode, "lyrics loading"
+        )
+        fun current(): Boolean = secondary[address] === token && subscriptions[address] === token.link &&
+            (token.generation == 0L || token.generation == track.currentTrackGeneration) &&
+            secondaryTrack()?.let { latest ->
+                latest.currentTrackGeneration == track.currentTrackGeneration &&
+                    latest.lyricLines === track.lyricLines
+            } == true
+        if (!current()) { secondary.remove(address, token); return }
         if (mode != LYRIC_SECONDARY_MODE_TRANSLATION &&
             mode != LYRIC_SECONDARY_MODE_ROMANIZATION
         ) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = request.optString("trackId"),
                 mode = mode,
                 reason = "invalid mode"
             )
             return
         }
-        val source = playbackStateReader.readPlaybackState()
-        val trackId = buildAlbumArtProtocolId(source)
+        val trackId = buildAlbumArtProtocolId(track.title, track.artist, track.album)
         val requestedTrackId = request.optString("trackId")
         if (requestedTrackId.isNotBlank() && requestedTrackId != trackId) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = requestedTrackId,
                 mode = mode,
                 reason = "stale track"
             )
             return
         }
-        val lines = playbackStateReader.runtimeLyricLinesSnapshot()
+        val lines = track.lyricLines
             .filter { it.text.isNotBlank() }
             .take(MAX_FULL_LYRICS_LINES)
         if (lines.isEmpty()) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = trackId,
                 mode = mode,
                 reason = "lyrics loading"
@@ -6375,7 +6490,7 @@ class BleGattServerManager(
         }
         if (items.isEmpty()) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = trackId,
                 mode = mode,
                 reason = "not available"
@@ -6397,7 +6512,7 @@ class BleGattServerManager(
             .toByteArray(Charsets.UTF_8)
         if (start.size > maximumPayload) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = trackId,
                 mode = mode,
                 reason = "start exceeds MTU"
@@ -6407,29 +6522,21 @@ class BleGattServerManager(
         packets += BleNotifyQueue.Packet(
             type = "lyricSecondaryStart",
             value = start,
-            delayAfterMs = FULL_LYRICS_NOTIFICATION_DELAY_MS
+            delayAfterMs = SECONDARY_FALLBACK_DELAY_MS
         )
 
         var partTotal = 0
+        val packetizer = SecondaryPacketizer(trackId, transferId, mode, maximumPayload, ::current)
         items.forEach { (lineIndex, text) ->
-            val parts = splitLyricSecondaryText(
-                trackId = trackId,
-                transferId = transferId,
-                mode = mode,
-                lineIndex = lineIndex,
-                text = text,
-                maximumPayload = maximumPayload
-            )
+            if (!current()) { secondary.remove(address, token); return }
+            val parts = packetizer.splitLyricSecondaryText(lineIndex, text)
+            if (!current()) { secondary.remove(address, token); return }
             if (parts.isEmpty()) {
-                logger("[LyricSecondary] line=$lineIndex skipped reason=part exceeds MTU")
-                return@forEach
+                return sendLyricSecondaryUnavailable(token, device, trackId, mode, "part exceeds MTU")
             }
-            logger(
-                "[LyricSecondary] line=$lineIndex chars=${text.length} " +
-                    "bytes=${text.toByteArray(Charsets.UTF_8).size} parts=${parts.size}"
-            )
             parts.forEachIndexed { partIndex, partText ->
-                val part = buildLyricSecondaryPartJson(
+                if (!current()) { secondary.remove(address, token); return }
+                val part = SecondaryPacketizer.buildLyricSecondaryPartJson(
                     trackId = trackId,
                     transferId = transferId,
                     mode = mode,
@@ -6442,14 +6549,11 @@ class BleGattServerManager(
                     packets += BleNotifyQueue.Packet(
                         type = "lyricSecondaryPart",
                         value = part,
-                        delayAfterMs = FULL_LYRICS_NOTIFICATION_DELAY_MS
+                        delayAfterMs = SECONDARY_FALLBACK_DELAY_MS
                     )
                     partTotal += 1
                 } else {
-                    logger(
-                        "[LyricSecondary] part line=$lineIndex " +
-                            "index=$partIndex/${parts.size} exceeds MTU bytes=${part.size}"
-                    )
+                    return sendLyricSecondaryUnavailable(token, device, trackId, mode, "part exceeds MTU")
                 }
             }
         }
@@ -6463,7 +6567,7 @@ class BleGattServerManager(
             .toByteArray(Charsets.UTF_8)
         if (end.size > maximumPayload || packets.size <= 1) {
             sendLyricSecondaryUnavailable(
-                device = device,
+                token, device = device,
                 trackId = trackId,
                 mode = mode,
                 reason = "payload unavailable"
@@ -6473,51 +6577,124 @@ class BleGattServerManager(
         packets += BleNotifyQueue.Packet(
             type = "lyricSecondaryEnd",
             value = end,
-            delayAfterMs = FULL_LYRICS_NOTIFICATION_DELAY_MS
+            delayAfterMs = SECONDARY_FALLBACK_DELAY_MS
         )
 
-        val startedAtMs = SystemClock.elapsedRealtime()
+        val preparedAt = SystemClock.elapsedRealtime()
+        if (token.startedMs == 0L) token.startedMs = preparedAt
+        val startedAtMs = token.startedMs
+        val submitted = AtomicBoolean()
+        val tooLarge = AtomicBoolean()
+        val largestFrame = packets.maxOf { it.value.size }
         logger(
             "[LyricSecondary] mtu=${maximumPayload + ATT_HEADER_SIZE} " +
                 "maxPayload=$maximumPayload"
         )
         logger(
             "[LyricSecondary] send start trackId=$trackId mode=$mode " +
-                "items=${items.size} parts=$partTotal"
+                "items=${items.size} parts=$partTotal transfer=$transferId repacked=$repacked"
         )
+        // Revalidate independently of notification callbacks. A stalled IPC parks only this job.
+        fun validate(): Boolean {
+            if (!current()) return false
+            val sampled = SystemClock.elapsedRealtime()
+            // Never let replacements for one stalled controller occupy both workers.
+            if (!validatingPeers.add(address)) {
+                sendLyricSecondaryUnavailable(token, device, trackId, mode, "busy")
+                return false
+            }
+            val fast = try {
+                runCatching(readSecondaryIdentity).getOrNull()
+            } finally {
+                validatingPeers.remove(address)
+            }
+            if (fast == null || buildAlbumArtProtocolId(fast.title, fast.artist, fast.album) != trackId ||
+                !current() || SystemClock.elapsedRealtime() - startedAtMs >= 15_000L
+            ) {
+                secondary.remove(address, token)
+                notifyQueue.wakeAfterValidation()
+                return false
+            }
+            val paused = token.validUntil in 1..SystemClock.elapsedRealtime()
+            token.validUntil = sampled + 500L
+            if (paused) {
+                logger("[LyricSecondary] transfer=$transferId recheckedMs=${SystemClock.elapsedRealtime()-sampled}")
+                notifyQueue.wakeAfterValidation()
+            }
+            executionHub.scheduled.schedule({
+                if (current()) {
+                    try { executionHub.secondary.execute { validate() } }
+                    catch (_: java.util.concurrent.RejectedExecutionException) {
+                        secondary.remove(address, token)
+                        notifyQueue.wakeAfterValidation()
+                    }
+                } else notifyQueue.wakeAfterValidation()
+            }, 180L, TimeUnit.MILLISECONDS)
+            return true
+        }
+        if (!validate() || !current()) return
+        val enqueuedAt = SystemClock.elapsedRealtime()
+        logger("[LyricSecondary] transfer=$transferId mode=$mode waitReadMs=${preparingAt-token.requestedAt} " +
+            "prepareMs=${preparedAt-preparingAt} validationMs=${enqueuedAt-preparedAt}")
+        // A hung Binder call must not keep a parked transfer alive indefinitely.
+        val expiry = executionHub.scheduled.schedule({
+            if (secondary.remove(address, token)) notifyQueue.wakeAfterValidation()
+        }, (15_000L - (SystemClock.elapsedRealtime() - startedAtMs)).coerceAtLeast(0), TimeUnit.MILLISECONDS)
         notifyQueue.enqueueLongJob(
             type = LYRIC_SECONDARY_JOB_TYPE,
             device = device,
             packets = packets,
+            secondaryTransferId = transferId,
+            firstSubmission = submitted,
             shouldCancel = {
-                val currentTrackId = playbackStateReader.readFastPlaybackSnapshot()
-                    ?.let { snapshot ->
-                        buildAlbumArtProtocolId(
-                            title = snapshot.title,
-                            artist = snapshot.artist,
-                            album = snapshot.album
-                        )
-                    }
-                currentTrackId != trackId
+                if (largestFrame > maximumPayloadFor(device)) tooLarge.set(true)
+                tooLarge.get() || !current()
             },
+            shouldPause = { current() && SystemClock.elapsedRealtime() >= token.validUntil },
             onComplete = {
+                expiry.cancel(false)
+                secondary.remove(address, token)
                 logger(
-                    "[LyricSecondary] send end mode=$mode parts=$partTotal " +
+                    "[LyricSecondary] send end transfer=$transferId mode=$mode parts=$partTotal " +
                         "costMs=${SystemClock.elapsedRealtime() - startedAtMs}"
                 )
             },
             onFailure = {
-                logger("[LyricSecondary] cancelled reason=track changed")
+                expiry.cancel(false)
+                if (tooLarge.get() && !submitted.get() && current()) {
+                    if (repacked) {
+                        sendLyricSecondaryUnavailable(token, device, trackId, mode, "MTU changed")
+                    } else {
+                        // Replace the token so a scheduled identity check cannot revive this plan.
+                        val next = SecondaryToken(token.link, track.currentTrackGeneration, token.requestedAt)
+                        next.startedMs = startedAtMs
+                        if (secondary.replace(address, token, next)) {
+                            try {
+                                executionHub.secondary.execute {
+                                    runCatching { prepareSecondary(device, request, next, repacked = true) }
+                                        .onFailure { sendLyricSecondaryUnavailable(next, device, trackId, mode, "repack failed") }
+                                }
+                            } catch (_: java.util.concurrent.RejectedExecutionException) {
+                                sendLyricSecondaryUnavailable(next, device, trackId, mode, "busy")
+                            }
+                        }
+                    }
+                } else {
+                    secondary.remove(address, token)
+                    logger("[LyricSecondary] cancelled mtuExceeded=${tooLarge.get()} submitted=${submitted.get()}")
+                }
             }
         )
     }
 
     private fun sendLyricSecondaryUnavailable(
+        token: SecondaryToken,
         device: BluetoothDevice,
         trackId: String,
         mode: String,
         reason: String
     ) {
+        if (!secondary.remove(device.address, token) || subscriptions[device.address] !== token.link) return
         val value = JSONObject()
             .put("type", "lyricSecondaryUnavailable")
             .put("trackId", trackId)
@@ -6529,6 +6706,10 @@ class BleGattServerManager(
             notifyQueue.enqueueShort(
                 device = device,
                 type = "lyricSecondaryUnavailable",
+                shouldCancel = {
+                    subscriptions[device.address] !== token.link || secondary.containsKey(device.address) ||
+                        value.size > maximumPayloadFor(device)
+                },
                 value = value,
                 delayAfterMs = SHORT_MESSAGE_DELAY_MS
             )
@@ -7018,86 +7199,6 @@ class BleGattServerManager(
         return trimmed
     }
 
-    private fun splitLyricSecondaryText(
-        trackId: String,
-        transferId: String,
-        mode: String,
-        lineIndex: Int,
-        text: String,
-        maximumPayload: Int
-    ): List<String> {
-        // String.codePoints() is only available from API 24. Build Unicode scalar
-        // strings explicitly so secondary lyrics remain surrogate-safe on minSdk 23.
-        val codePoints = buildList {
-            var offset = 0
-            while (offset < text.length) {
-                val codePoint = Character.codePointAt(text, offset)
-                add(String(Character.toChars(codePoint)))
-                offset += Character.charCount(codePoint)
-            }
-        }
-        val parts = mutableListOf<String>()
-        var current = ""
-        codePoints.forEach { unit ->
-            val candidate = current + unit
-            val candidatePayload = buildLyricSecondaryPartJson(
-                trackId = trackId,
-                transferId = transferId,
-                mode = mode,
-                lineIndex = lineIndex,
-                partIndex = parts.size,
-                partCount = LYRIC_SECONDARY_PART_COUNT_PLACEHOLDER,
-                text = candidate
-            ).toByteArray(Charsets.UTF_8)
-            if (candidatePayload.size <= maximumPayload) {
-                current = candidate
-            } else {
-                if (current.isBlank()) {
-                    return emptyList()
-                }
-                parts += current
-                current = unit
-                val singlePayload = buildLyricSecondaryPartJson(
-                    trackId = trackId,
-                    transferId = transferId,
-                    mode = mode,
-                    lineIndex = lineIndex,
-                    partIndex = parts.size,
-                    partCount = LYRIC_SECONDARY_PART_COUNT_PLACEHOLDER,
-                    text = current
-                ).toByteArray(Charsets.UTF_8)
-                if (singlePayload.size > maximumPayload) {
-                    return emptyList()
-                }
-            }
-        }
-        if (current.isNotBlank()) {
-            parts += current
-        }
-        return parts
-    }
-
-    private fun buildLyricSecondaryPartJson(
-        trackId: String,
-        transferId: String,
-        mode: String,
-        lineIndex: Int,
-        partIndex: Int,
-        partCount: Int,
-        text: String
-    ): String {
-        return JSONObject()
-            .put("type", "lyricSecondaryPart")
-            .put("trackId", trackId)
-            .put("transferId", transferId)
-            .put("mode", mode)
-            .put("lineIndex", lineIndex)
-            .put("partIndex", partIndex)
-            .put("partCount", partCount)
-            .put("text", text)
-            .toString()
-    }
-
     private fun chooseLogChunkSize(maximumPayload: Int): Int {
         for (candidate in MAX_LOG_CHUNK_RAW_BYTES downTo 1) {
             val sample = JSONObject()
@@ -7167,7 +7268,7 @@ class BleGattServerManager(
         )
         private const val CLIENT_CAPABILITY_WAIT_MS = 250L
         private const val RECONNECT_SYNC_COOLDOWN_MS = 1_000L
-        private const val RECONNECT_SYNC_CURRENT_WORD_DELAY_MS = 350L
+        private const val RECONNECT_SYNC_CURRENT_WORD_DELAY_MS = ReconnectTail.DELAY_MS
         private const val PLAYBACK_DIFF_SKIP_LOG_INTERVAL_MS = 10_000L
         private const val ALBUM_ART_ENABLED = true
         private const val DEBUG_ART_DIAGNOSTICS = false
@@ -7214,6 +7315,7 @@ class BleGattServerManager(
             }
         }
         private const val FULL_LYRICS_NOTIFICATION_DELAY_MS = 20L
+        private const val SECONDARY_FALLBACK_DELAY_MS = 20L
         private const val FULL_LYRICS_JSON_NOTIFICATION_DELAY_MS = 5L
         private const val FULL_LYRICS_BINARY_NOTIFICATION_DELAY_MS = 2L
         private const val FULL_LYRICS_MAX_SEND_MS = 10_000L
@@ -7241,7 +7343,6 @@ class BleGattServerManager(
         private const val PLAY_STATS_JOB_TYPE = "playStats"
         private const val LYRIC_SECONDARY_MODE_TRANSLATION = "translation"
         private const val LYRIC_SECONDARY_MODE_ROMANIZATION = "romanization"
-        private const val LYRIC_SECONDARY_PART_COUNT_PLACEHOLDER = 999
         private val SECONDARY_LYRIC_PLACEHOLDERS = setOf(
             "--",
             "---",
@@ -7254,10 +7355,9 @@ class BleGattServerManager(
         )
         private const val DEFAULT_HISTORY_PAGE_LIMIT = 10
         private const val MAX_HISTORY_PAGE_LIMIT = 20
-        private const val MAX_HISTORY_CHUNK_RAW_BYTES = 300
+        private val HISTORY_COMMANDS = setOf("GET_PLAY_HISTORY_PAGE", "GET_PLAY_HISTORY_SINCE", "GET_PLAY_STATS")
         private const val HISTORY_NOTIFICATION_DELAY_MS = 20L
         private const val HISTORY_MAX_SEND_MS = 8_000L
-        private const val MAX_HISTORY_ERROR_CHARS = 100
         private const val CALLBACK_LOG_DEDUP_WINDOW_MS = 500L
         private const val GATT_REDISCOVERY_GRACE_MS = 5_000L
         private const val NOTIFY_FAILURE_SUSPECT_THRESHOLD = 3

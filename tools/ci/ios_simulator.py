@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boot an available iOS simulator, then run exactly one XCTest scheme once."""
+"""Create a disposable iPhone simulator and run one XCTest scheme."""
 import argparse
 import json
 import os
@@ -93,6 +93,32 @@ def read_results(xcrun, bundle, out):
     return values
 
 
+def select_phone(runtimes, devices):
+    available = sorted(
+        (r for r in runtimes if r.get("isAvailable") and
+         r.get("identifier", "").startswith("com.apple.CoreSimulator.SimRuntime.iOS-")),
+        key=lambda r: tuple(map(int, re.findall(r"\d+", r["identifier"]))),
+        reverse=True,
+    )
+    # A configured iPhone is only a model template. Never use its data or UDID.
+    for runtime in available:
+        key = runtime["identifier"]
+        phones = [d for d in devices.get(key, []) if d.get("isAvailable")
+                  and d.get("name", "").startswith("iPhone") and d.get("deviceTypeIdentifier")]
+        if phones:
+            phone = max(phones, key=lambda d: d["name"])
+            return key, phone["deviceTypeIdentifier"], phone["name"]
+
+    # A fresh simulator installation may have runtimes but no device instances.
+    # Respect the runtime's supported model list and its ordering.
+    for runtime in available:
+        for model in runtime.get("supportedDeviceTypes", []):
+            if (model.get("productFamily") == "iPhone" and model.get("name", "").startswith("iPhone")
+                    and model.get("identifier")):
+                return runtime["identifier"], model["identifier"], model["name"]
+    raise RuntimeError("no available iPhone simulator or supported iPhone model for an available iOS runtime")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("scheme", choices=("sonyMusic", "LyricsReadingUITests"))
@@ -105,16 +131,26 @@ def main():
     xcrun = os.environ.get("XCRUN", "xcrun")
     xcodebuild = os.environ.get("XCODEBUILD", "xcodebuild")
     runtimes = json.loads(subprocess.check_output([xcrun, "simctl", "list", "runtimes", "-j"]))
-    available = {r["identifier"] for r in runtimes["runtimes"] if r.get("isAvailable") and r["identifier"].startswith("com.apple.CoreSimulator.SimRuntime.iOS-")}
-    devices = json.loads(subprocess.check_output([xcrun, "simctl", "list", "devices", "available", "-j"]))
-    candidates = [(runtime, d) for runtime, items in devices["devices"].items() if runtime in available for d in items if d.get("isAvailable") and d.get("name", "").startswith("iPhone")]
-    if not candidates:
-        raise RuntimeError("no available iPhone simulator with an available iOS runtime")
-    runtime, device = sorted(candidates, key=lambda item: (item[0], item[1]["name"]), reverse=True)[0]
-    udid = device["udid"]
-    print(f"Using {device['name']} ({udid}), runtime {runtime}", flush=True)
-    (out / "simulator.txt").write_text(f"{device['name']} {udid} {runtime}\n")
-    booted = device.get("state") == "Booted"
+    devices = json.loads(subprocess.check_output([xcrun, "simctl", "list", "devices", "available", "-j"]))["devices"]
+    runtime, device_type, model_name = select_phone(runtimes["runtimes"], devices)
+    known_ids = {d["udid"].lower() for items in devices.values() for d in items if d.get("udid")}
+    udid = subprocess.check_output(
+        [xcrun, "simctl", "create", f"MusicBleCI-{args.scheme}", device_type, runtime],
+        text=True,
+    ).strip()
+    if not udid or udid.lower() in known_ids:
+        raise RuntimeError("simctl did not allocate an isolated device")
+    try:
+        print(f"Using isolated {model_name} ({udid}), runtime {runtime}", flush=True)
+        (out / "simulator.txt").write_text(f"{model_name} {udid} {runtime}\n")
+        run_scheme(args, out, xcrun, xcodebuild, udid)
+    finally:
+        subprocess.run([xcrun, "simctl", "shutdown", udid], check=False)
+        subprocess.run([xcrun, "simctl", "delete", udid], check=True)
+
+
+def run_scheme(args, out, xcrun, xcodebuild, udid):
+    booted = False
     for attempt in (1, 2):
         log = out / f"boot-{attempt}.log"
         started = 0 if booted else command([xcrun, "simctl", "boot", udid], log)

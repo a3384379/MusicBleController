@@ -118,9 +118,6 @@ struct ContentView: View {
                     }
                 )
             }
-            .onChange(of: preferences.lyricDisplayMode) { _, mode in
-                manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: mode)
-            }
             .onChange(of: preferences.compactLyricsEnabled, initial: true) { _, _ in
                 manager.refreshLiveActivityAppearance()
             }
@@ -146,13 +143,6 @@ struct ContentView: View {
                     showLyricsDisplaySettings = true
                 }
                 #endif
-            }
-            .onChange(of: showFullLyrics) { _, presented in
-                if presented {
-                    manager.requestFullLyricsOptionalFieldsIfNeeded(
-                        displayMode: preferences.lyricDisplayMode
-                    )
-                }
             }
             .onChange(of: preferences.appExperienceMode) { _, mode in
                 if mode == .daily {
@@ -898,7 +888,6 @@ private struct LyricsPreviewStoreView: View {
     }
     private func openFullLyrics() {
         if document.lines.isEmpty { manager.sendGetFullLyrics(force: true) }
-        manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: preferences.lyricDisplayMode)
         showFullLyrics = true
     }
 }
@@ -924,7 +913,8 @@ private struct PlaybackProgressStoreView: View {
                 accessibilityValue: "\(format(displayedPosition, duration: timeline.durationMs))，共 \(format(timeline.durationMs, duration: timeline.durationMs))",
                 onEditingChanged: { editing in
                     editing ? manager.beginSeeking() : manager.finishSeeking()
-                }
+                },
+                onEditingCancelled: manager.cancelSeeking
             )
             Text(format(timeline.durationMs, duration: timeline.durationMs))
                 .frame(width: 44, alignment: .trailing)
@@ -953,6 +943,7 @@ struct CompactPlayerSlider: View {
     let accessibilityLabel: String
     let accessibilityValue: String
     let onEditingChanged: (Bool) -> Void
+    let onEditingCancelled: () -> Void
 
     var body: some View {
         CompactNativePlayerSlider(configuration: self)
@@ -973,8 +964,9 @@ private struct CompactNativePlayerSlider: UIViewRepresentable {
         slider.addTarget(
             context.coordinator,
             action: #selector(Coordinator.endEditing),
-            for: [.touchUpInside, .touchUpOutside, .touchCancel]
+            for: [.touchUpInside, .touchUpOutside]
         )
+        slider.addTarget(context.coordinator, action: #selector(Coordinator.cancelEditing), for: .touchCancel)
         slider.onAccessibilityAdjustment = { [weak coordinator = context.coordinator] control, direction in
             coordinator?.adjustAccessibility(control, direction: direction)
         }
@@ -982,17 +974,14 @@ private struct CompactNativePlayerSlider: UIViewRepresentable {
     }
 
     func updateUIView(_ slider: CompactSliderControl, context: Context) {
-        context.coordinator.parent = configuration
+        let coordinator = context.coordinator
+        if !configuration.isEnabled || (configuration.step != nil && coordinator.parent.range != configuration.range) {
+            coordinator.interruptEditing()
+        }
+        coordinator.parent = configuration
         slider.minimumValue = Float(configuration.range.lowerBound)
         slider.maximumValue = Float(configuration.range.upperBound)
         slider.isEnabled = configuration.isEnabled
-        if !configuration.isEnabled, context.coordinator.isEditing {
-            let coordinator = context.coordinator
-            DispatchQueue.main.async { [weak coordinator] in
-                guard let coordinator, !coordinator.parent.isEnabled else { return }
-                coordinator.endEditing()
-            }
-        }
         if !context.coordinator.isEditing {
             slider.value = Float(min(
                 max(configuration.value.wrappedValue, configuration.range.lowerBound),
@@ -1005,6 +994,10 @@ private struct CompactNativePlayerSlider: UIViewRepresentable {
         slider.accessibilityValue = configuration.accessibilityValue
     }
 
+    static func dismantleUIView(_ slider: CompactSliderControl, coordinator: Coordinator) {
+        coordinator.interruptEditing()
+    }
+
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: CompactSliderControl, context: Context) -> CGSize? {
         CGSize(width: proposal.width ?? 160, height: CompactSliderPresentation.interactionHeight)
     }
@@ -1012,17 +1005,40 @@ private struct CompactNativePlayerSlider: UIViewRepresentable {
     final class Coordinator: NSObject {
         var parent: CompactPlayerSlider
         private(set) var isEditing = false
+        private var pendingCancellation: (() -> Void)?
 
         init(parent: CompactPlayerSlider) { self.parent = parent }
 
+        // SwiftUI can disable or dismantle a control inside an update. Detach
+        // the old gesture now and publish once outside that update.
+        func interruptEditing() {
+            guard isEditing else { return }
+            isEditing = false
+            pendingCancellation = parent.onEditingCancelled
+            DispatchQueue.main.async { self.deliverCancellation() }
+        }
+
+        private func deliverCancellation() {
+            let callback = pendingCancellation
+            pendingCancellation = nil
+            callback?()
+        }
+
+        @objc func cancelEditing() {
+            guard isEditing else { return }
+            isEditing = false
+            parent.onEditingCancelled()
+        }
+
         @objc func beginEditing() {
             guard parent.isEnabled, !isEditing else { return }
+            deliverCancellation()
             isEditing = true
             parent.onEditingChanged(true)
         }
 
         @objc func valueChanged(_ slider: UISlider) {
-            guard parent.isEnabled else { return }
+            guard parent.isEnabled, isEditing || !slider.isTracking else { return }
             // Non-touch changes must commit as one complete edit, too.
             let completesImmediately = !isEditing
             beginEditing()
@@ -1152,7 +1168,12 @@ private struct VolumeControlStoreView: View {
                         isEnabled: isAvailable,
                         accessibilityLabel: "音量",
                         accessibilityValue: volume.maximum > 0 ? "\(displayedVolume)，最大 \(volume.maximum)" : "尚未同步",
-                        onEditingChanged: handleEditing
+                        onEditingChanged: handleEditing,
+                        onEditingCancelled: {
+                            feedbackGeneration += 1
+                            feedbackVisible = false
+                            manager.cancelVolumeSeeking()
+                        }
                     )
 
                     if feedbackVisible, isAvailable {
@@ -1397,7 +1418,7 @@ struct CompactSliderPresentation {
     }
 }
 
-private enum DarkPlaybackVisualState: Equatable {
+enum DarkPlaybackVisualState: Equatable {
     case playing
     case paused
     case loading
@@ -1737,7 +1758,7 @@ private struct DarkLyricRhythmLine: View {
     }
 }
 
-private final class NaturalPseudoSpectrumEngine: ObservableObject {
+final class NaturalPseudoSpectrumEngine: ObservableObject {
     private struct Constants {
         static let minBars = 28
         static let maxBars = 44
@@ -1751,6 +1772,15 @@ private final class NaturalPseudoSpectrumEngine: ObservableObject {
         static let idleBaseline = 0.10
     }
 
+    private struct Bar {
+        let band: RhythmBandProfile
+        let localPhase: Double
+        let group: Double
+        let neighborWeight: Double
+    }
+
+    private var bars: [Bar] = []
+    private var raw: [Double] = []
     private var levels: [Double] = []
     private var lastTime: TimeInterval?
     private var lastTrackSeed = ""
@@ -1771,47 +1801,56 @@ private final class NaturalPseudoSpectrumEngine: ObservableObject {
     ) -> [Double] {
         let count = barCount(for: width)
         ensureLevelCount(count)
+        let trackChanged = trackSeed != lastTrackSeed
         updateSeedIfNeeded(trackSeed: trackSeed, time: time)
+        if trackChanged || bars.count != count {
+            prepareBars(count: count)
+        }
         updateWordPulseIfNeeded(wordSignature: wordSignature, time: time)
 
         let delta = min(max(time - (lastTime ?? time), 1.0 / 60.0), 0.12)
         lastTime = time
 
-        let rawTargets = rawTargets(
-            count: count,
-            time: time,
-            state: state,
-            lyricProgress: lyricProgress,
-            positionMs: positionMs
-        )
-        let targets = smoothTargets(rawTargets)
-
-        for index in levels.indices {
-            let target = targets[index]
-            let coefficient: Double
-            if target > levels[index] {
-                coefficient = Constants.attack
-            } else if state == .paused {
-                coefficient = Constants.pauseRelease
-            } else if state == .stopped {
-                coefficient = Constants.stoppedRelease
-            } else {
-                coefficient = Constants.release
-            }
-            let frameAdjusted = 1.0 - pow(1.0 - coefficient, delta * 60.0)
-            levels[index] += (target - levels[index]) * frameAdjusted
+        updateTargets(time: time, state: state, lyricProgress: lyricProgress, positionMs: positionMs)
+        let release: Double
+        switch state {
+        case .paused: release = Constants.pauseRelease
+        case .stopped: release = Constants.stoppedRelease
+        default: release = Constants.release
         }
-
+        let rise = 1.0 - pow(1.0 - Constants.attack, delta * 60.0)
+        let fall = 1.0 - pow(1.0 - release, delta * 60.0)
+        for index in levels.indices {
+            let weight = bars[index].neighborWeight
+            let left = raw[max(0, index - 1)]
+            let right = raw[min(count - 1, index + 1)]
+            let target = raw[index] * (1.0 - weight * 2.0) + left * weight + right * weight
+            let adjusted = target > levels[index] ? rise : fall
+            levels[index] += (target - levels[index]) * adjusted
+        }
         return levels
     }
 
-    private func rawTargets(
-        count: Int,
+    // Width and track seed determine the stable part of each band. Keep
+    // resizing interpolation in ensureLevelCount and only rebuild this
+    // table when the number of bars or the track actually changes.
+    private func prepareBars(count: Int) {
+        bars = (0..<count).map { index in
+            let x = Double(index) / Double(max(count - 1, 1))
+            let noise = seededUnit(index: index + Int(stableSeed % 997))
+            let nearBoundary = abs(x - 0.28) < 0.035 || abs(x - 0.76) < 0.035
+            return Bar(band: bandProfile(x), localPhase: noise * Double.pi * 2.0,
+                       group: floor(x * 9.0), neighborWeight: nearBoundary ? 0.06 : 0.13)
+        }
+        if raw.count != count { raw = Array(repeating: 0, count: count) }
+    }
+
+    private func updateTargets(
         time: TimeInterval,
         state: DarkPlaybackVisualState,
         lyricProgress: Double,
         positionMs: Int64
-    ) -> [Double] {
+    ) {
         let playbackPhase = Double(positionMs % 12_000) / 12_000.0
         let seedPhase = Double(stableSeed % 1_000) / 1_000.0 * Double.pi * 2.0
         let phase = (state == .paused || state == .stopped)
@@ -1822,12 +1861,11 @@ private final class NaturalPseudoSpectrumEngine: ObservableObject {
         let wordPulse = state == .playing ? currentWordPulse(time: time) : 0
         let entrance = trackEntrancePulse(time: time)
 
-        return (0..<count).map { index in
-            let x = Double(index) / Double(max(count - 1, 1))
-            let band = bandProfile(x)
-            let seedNoise = seededUnit(index: index + Int(stableSeed % 997))
-            let localPhase = seedNoise * Double.pi * 2.0
-            let group = floor(x * 9.0)
+        for index in bars.indices {
+            let bar = bars[index]
+            let band = bar.band
+            let localPhase = bar.localPhase
+            let group = bar.group
             let low = sin(phase * band.lowRate + localPhase * 0.62 + group * 0.38)
             let mid = sin(phase * band.midRate + localPhase * 1.17 + sin(phase * 0.62 + group) * 0.46)
             let high = sin(phase * band.highRate + localPhase * 2.3 + group * 1.15)
@@ -1845,7 +1883,7 @@ private final class NaturalPseudoSpectrumEngine: ObservableObject {
                 + wordPulse * band.wordAmount
                 + entrance * band.entranceAmount
                 + lyricAccent
-            return min(1.0, max(0.04, energy))
+            raw[index] = min(1.0, max(0.04, energy))
         }
     }
 
@@ -1876,19 +1914,6 @@ private final class NaturalPseudoSpectrumEngine: ObservableObject {
             return 0.14 + 0.06 * (sin(time * 1.0) + 1.0) / 2.0
         case .stopped:
             return 0.0
-        }
-    }
-
-    private func smoothTargets(_ raw: [Double]) -> [Double] {
-        guard raw.count > 2 else { return raw }
-        return raw.indices.map { index in
-            let x = Double(index) / Double(max(raw.count - 1, 1))
-            let nearBandBoundary = abs(x - 0.28) < 0.035 || abs(x - 0.76) < 0.035
-            let neighborWeight = nearBandBoundary ? 0.06 : 0.13
-            let selfWeight = 1.0 - neighborWeight * 2.0
-            let left = raw[max(0, index - 1)]
-            let right = raw[min(raw.count - 1, index + 1)]
-            return raw[index] * selfWeight + left * neighborWeight + right * neighborWeight
         }
     }
 
@@ -2086,27 +2111,15 @@ struct KaraokeLyricText: View {
     @State private var renderedProgress = 0.0
     @State private var previousTargetProgress: Double?
 
-    private var rawHighlightResult: KaraokeHighlightResult {
-        KaraokeHighlightResolver.resolve(
-            text: text,
-            words: words,
-            positionMs: positionMs,
-            fallbackProgress: progress
-        )
-    }
+    @State private var highlightCache = KaraokeHighlightCache()
 
-    private var targetHighlightResult: KaraokeHighlightResult {
-        KaraokeHighlightResolver.resolve(
-            text: text,
-            words: words,
-            positionMs: positionMs,
-            fallbackProgress: progress,
-            lookAheadMs: isPlaying && !reduceMotion ? interpolationLookAheadMs : 0
-        )
+    private func highlightProgress(lookAheadMs: Int64) -> Double {
+        highlightCache.progress(text: text, words: words, positionMs: positionMs,
+                                fallbackProgress: progress, lookAheadMs: lookAheadMs)
     }
 
     private var targetProgress: Double {
-        targetHighlightResult.normalizedProgress
+        highlightProgress(lookAheadMs: isPlaying && !reduceMotion ? interpolationLookAheadMs : 0)
     }
 
     private var interpolationDuration: TimeInterval {
@@ -2130,6 +2143,7 @@ struct KaraokeLyricText: View {
         .accessibilityLabel(text)
         .onAppear(perform: resetProgress)
         .onChange(of: text) { _, _ in resetProgress() }
+        .onChange(of: words) { _, _ in resetProgress() }
         .onChange(of: targetProgress) { oldValue, newValue in
             updateRenderedProgress(from: oldValue, to: newValue)
         }
@@ -2148,7 +2162,7 @@ struct KaraokeLyricText: View {
     }
 
     private func resetProgress() {
-        let progress = rawHighlightResult.normalizedProgress
+        let progress = highlightProgress(lookAheadMs: 0)
         previousTargetProgress = progress
         var transaction = Transaction()
         transaction.animation = nil
@@ -2188,81 +2202,79 @@ struct KaraokeHighlightResult: Equatable {
     }
 }
 
-enum KaraokeHighlightResolver {
-    static func resolve(
-        text: String,
-        words: [LyricWord],
-        positionMs: Int64?,
-        fallbackProgress: Double,
-        lookAheadMs: Int64 = 0
-    ) -> KaraokeHighlightResult {
-        let characters = Array(text)
-        let count = characters.count
-        guard count > 0 else {
-            return KaraokeHighlightResult(
-                highlightedText: "",
-                remainingText: "",
-                highlightedCharacterCount: 0,
-                highlightedCharacterProgress: 0,
-                totalCharacterCount: 0
-            )
-        }
-        let highlightProgress: Double
-        if let positionMs, !words.isEmpty {
-            highlightProgress = wordHighlightProgress(
-                textCharacters: characters,
-                words: words,
-                positionMs: positionMs + max(lookAheadMs, 0)
-            )
+// One immutable layout per displayed lyric. Swapping either text or timing
+// replaces the whole entry, including when two lines repeat the same text.
+final class KaraokeHighlightCache {
+    private var entry: (text: String, words: [LyricWord], layout: KaraokeHighlightLayout)?
+
+    func progress(text: String, words: [LyricWord], positionMs: Int64?,
+                  fallbackProgress: Double, lookAheadMs: Int64 = 0) -> Double {
+        let layout: KaraokeHighlightLayout
+        if let entry, entry.text == text, entry.words == words {
+            layout = entry.layout
         } else {
-            let boundedProgress = min(max(fallbackProgress, 0), 1)
-            highlightProgress = Double(count) * boundedProgress
+            layout = KaraokeHighlightLayout(text: text, words: words)
+            entry = (text, words, layout)
         }
-        let boundedHighlightProgress = min(max(highlightProgress, 0), Double(count))
-        let highlightCount = Int(boundedHighlightProgress.rounded(.down))
-        return KaraokeHighlightResult(
-            highlightedText: String(characters.prefix(highlightCount)),
-            remainingText: String(characters.dropFirst(highlightCount)),
-            highlightedCharacterCount: highlightCount,
-            highlightedCharacterProgress: boundedHighlightProgress,
-            totalCharacterCount: count
-        )
+        guard layout.count > 0 else { return 0 }
+        return layout.highlightedCharacters(positionMs: positionMs, fallbackProgress: fallbackProgress,
+                                             lookAheadMs: lookAheadMs) / Double(layout.count)
+    }
+}
+
+private struct KaraokeHighlightLayout {
+    private struct Span {
+        let startMs: Int64
+        let durationMs: Int64
+        let lower: Int
+        let upper: Int
     }
 
-    private static func wordHighlightProgress(
-        textCharacters: [Character],
-        words: [LyricWord],
-        positionMs: Int64
-    ) -> Double {
-        var searchStart = 0
-        var completedEnd = 0
-        for word in words {
-            let wordCharacters = Array(word.text)
-            guard !wordCharacters.isEmpty else { continue }
-            let wordStart = find(
-                wordCharacters,
-                in: textCharacters,
-                startingAt: searchStart
-            ) ?? min(searchStart, textCharacters.count)
-            let wordEnd = min(wordStart + wordCharacters.count, textCharacters.count)
-            guard positionMs >= word.startMs else {
-                return Double(min(completedEnd, textCharacters.count))
-            }
-            let durationMs = max(word.durationMs, 1)
-            let elapsedMs = positionMs - word.startMs
-            if elapsedMs < durationMs {
-                let fraction = min(max(Double(elapsedMs) / Double(durationMs), 0), 1)
-                let partialProgress = Double(wordStart) +
-                    Double(max(wordEnd - wordStart, 0)) * fraction
-                return min(
-                    max(partialProgress, Double(completedEnd)),
-                    Double(textCharacters.count)
-                )
-            }
-            completedEnd = max(completedEnd, wordEnd)
-            searchStart = wordEnd
+    let count: Int
+    private let hasTiming: Bool
+    private let spans: [Span]
+
+    init(text: String, words: [LyricWord]) {
+        hasTiming = !words.isEmpty
+        guard hasTiming else {
+            count = text.count
+            spans = []
+            return
         }
-        return Double(textCharacters.count)
+        let characters = Array(text)
+        count = characters.count
+        var result: [Span] = []
+        result.reserveCapacity(words.count)
+        var cursor = 0
+        for word in words where !word.text.isEmpty {
+            let token = Array(word.text)
+            let start = Self.find(token, in: characters, startingAt: cursor) ?? cursor
+            cursor = min(start + token.count, count)
+            result.append(Span(startMs: word.startMs, durationMs: max(1, word.durationMs),
+                               lower: start, upper: cursor))
+        }
+        spans = result
+    }
+
+    func highlightedCharacters(positionMs: Int64?, fallbackProgress: Double, lookAheadMs: Int64) -> Double {
+        guard count > 0 else { return 0 }
+        guard let positionMs, hasTiming else {
+            return fallbackProgress.isNaN ? 0 : Double(count) * min(max(fallbackProgress, 0), 1)
+        }
+        let (projected, overflow) = positionMs.addingReportingOverflow(max(lookAheadMs, 0))
+        let target = overflow ? Int64.max : projected
+        var completed = 0
+        // Preserve document order, including overlapping or non-monotonic word times.
+        for span in spans {
+            guard target >= span.startMs else { return Double(completed) }
+            let (elapsed, overflowed) = target.subtractingReportingOverflow(span.startMs)
+            if !overflowed && elapsed < span.durationMs {
+                return Double(span.lower) + Double(span.upper - span.lower) *
+                    (Double(elapsed) / Double(span.durationMs))
+            }
+            completed = span.upper
+        }
+        return Double(count)
     }
 
     private static func find(
@@ -2281,6 +2293,31 @@ enum KaraokeHighlightResolver {
             }
         }
         return nil
+    }
+}
+
+// Full slices remain available for consumers that need the highlighted text.
+// The renderer only needs numeric progress and never constructs these strings.
+enum KaraokeHighlightResolver {
+    static func resolve(
+        text: String,
+        words: [LyricWord],
+        positionMs: Int64?,
+        fallbackProgress: Double,
+        lookAheadMs: Int64 = 0
+    ) -> KaraokeHighlightResult {
+        let layout = KaraokeHighlightLayout(text: text, words: words)
+        let partial = layout.highlightedCharacters(positionMs: positionMs, fallbackProgress: fallbackProgress,
+                                                    lookAheadMs: lookAheadMs)
+        let count = Int(partial.rounded(.down))
+        let cut = text.index(text.startIndex, offsetBy: count)
+        return KaraokeHighlightResult(
+            highlightedText: String(text[..<cut]),
+            remainingText: String(text[cut...]),
+            highlightedCharacterCount: count,
+            highlightedCharacterProgress: partial,
+            totalCharacterCount: layout.count
+        )
     }
 }
 

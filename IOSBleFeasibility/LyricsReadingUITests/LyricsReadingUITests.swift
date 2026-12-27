@@ -1,9 +1,45 @@
 import XCTest
+import UIKit
 import Vision
 
 final class LyricsReadingUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
+    }
+
+    func testHistoryPreviewDisconnectScrollSyncReopenAndClear() {
+        let app = XCUIApplication()
+        app.launchArguments = ["--history-reading-ui-test"]
+        app.launch()
+        func row(_ id: Int) -> XCUIElement {
+            app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Fixture #\(id).")).firstMatch
+        }
+        func waitForRemoval(_ element: XCUIElement) {
+            let gone = XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: element)
+            XCTAssertEqual(XCTWaiter.wait(for: [gone], timeout: 5), .completed)
+        }
+        XCTAssertTrue(row(30).waitForExistence(timeout: 8))
+        app.buttons["Drop"].tap()
+        waitForRemoval(row(30))
+        app.buttons["Sync"].tap()
+        XCTAssertTrue(app.staticTexts["Done 1"].waitForExistence(timeout: 6))
+        let anchor = row(2)
+        for _ in 0..<10 {
+            if anchor.exists && anchor.isHittable { break }
+            app.swipeUp()
+        }
+        XCTAssertTrue(anchor.isHittable)
+        let y = anchor.frame.midY
+        app.buttons["Sync"].tap()
+        XCTAssertTrue(app.staticTexts["Done 2"].waitForExistence(timeout: 6))
+        XCTAssertTrue(anchor.isHittable)
+        XCTAssertEqual(anchor.frame.midY, y, accuracy: 12)
+        app.buttons["Open"].tap()
+        XCTAssertTrue(row(31).waitForExistence(timeout: 6))
+        app.buttons["Clear"].tap()
+        waitForRemoval(row(31))
+        app.buttons["Open"].tap()
+        XCTAssertFalse(row(31).waitForExistence(timeout: 2))
     }
 
     private func launch(_ arguments: [String] = []) -> XCUIApplication {
@@ -13,12 +49,61 @@ final class LyricsReadingUITests: XCTestCase {
         return app
     }
 
+    private func dragLyrics(_ list: XCUIElement, in app: XCUIApplication, down: Bool = false) {
+        // Large type nests two scroll views. Keep both touch points inside the
+        // visible portion of the inner list so the outer page cannot own the swipe.
+        let visible = list.frame.intersection(app.frame)
+        XCTAssertGreaterThan(visible.height, 50)
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: visible.midX, dy: visible.minY + visible.height * (down ? 0.25 : 0.75)))
+        let end = origin.withOffset(CGVector(dx: visible.midX, dy: visible.minY + visible.height * (down ? 0.75 : 0.25)))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.12)
+    }
+
+    // Simulate an incoming data update via one short press. These controls
+    // exist only in the fixture. Production controls still receive normal taps.
+    private func sendFixtureUpdate(_ name: String, in app: XCUIApplication) {
+        let control = app.buttons["fixture.\(name)"]
+        XCTAssertTrue(control.isHittable)
+        control.press(forDuration: 0.1)
+    }
+
+    func testFollowCentersAdjacentPlaybackAndSlidingWindowAtUnchangedArrayIndex() {
+        for argument in ["--sliding-window", "--adjacent-playback"] {
+            let app = launch([argument])
+            let list = app.scrollViews["fullLyrics.list"]
+            XCTAssertTrue(list.waitForExistence(timeout: 5))
+            if argument == "--adjacent-playback" {
+                sendFixtureUpdate("fill", in: app)
+                XCTAssertEqual(app.buttons["fixture.fill"].value as? String, "ready")
+                let original = app.buttons["fullLyrics.line.22"]
+                XCTAssertTrue(original.waitForExistence(timeout: 3))
+                XCTAssertTrue(original.isSelected)
+                XCTAssertEqual(original.frame.midY, list.frame.midY, accuracy: 12)
+            }
+            for next in 23...26 {
+                sendFixtureUpdate("advance", in: app)
+                XCTAssertEqual(app.buttons["fixture.advance"].value as? String, String(next))
+                let row = app.buttons["fullLyrics.line.\(next)"]
+                XCTAssertTrue(row.waitForExistence(timeout: 3))
+                XCTAssertTrue(row.isSelected)
+                XCTAssertTrue(row.isHittable)
+                XCTAssertEqual(row.frame.midY, list.frame.midY, accuracy: 12)
+                XCTAssertFalse(app.buttons["fullLyrics.returnToCurrent"].exists)
+            }
+            XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "0")
+            attach(app, "lyrics-follow" + argument)
+            app.terminate()
+        }
+    }
+
     func testBrowsingSurvivesPlaybackAndWindowExpansionThenReturnsAndChangesTrack() throws {
         let app = launch()
         let list = app.scrollViews["fullLyrics.list"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["fullLyrics.line.22"].isSelected, "A nonzero window must highlight the array position for line 22")
-        list.swipeUp(velocity: .slow)
+        XCTAssertEqual(app.buttons["fullLyrics.line.22"].frame.midY, list.frame.midY, accuracy: 12)
+        dragLyrics(list, in: app)
         let resume = app.buttons["fullLyrics.returnToCurrent"]
         XCTAssertTrue(resume.waitForExistence(timeout: 3))
         let viewport = list.frame
@@ -37,7 +122,8 @@ final class LyricsReadingUITests: XCTestCase {
         attach(app, "lyrics-before-fill")
         try assertRendered(renderedOriginal, in: app)
         print("Reading anchor before fill: \(identifier) y=\(readingY), viewport=\(viewport)")
-        app.buttons["fixture.fill"].tap()
+        sendFixtureUpdate("fill", in: app)
+        XCTAssertEqual(app.buttons["fixture.fill"].value as? String, "ready")
         attach(app, "lyrics-immediate-after-fill")
         print("Reading anchor after fill: \(app.buttons[identifier].frame)")
         XCTAssertTrue(app.buttons["fullLyrics.line.22"].isSelected)
@@ -47,19 +133,27 @@ final class LyricsReadingUITests: XCTestCase {
         try assertRendered(renderedOriginal, in: app)
         try assertRendered("Translation \(lineNumber)", in: app)
         attach(app, "lyrics-rendered-after-fill")
-        app.buttons["fixture.advance"].tap()
+        sendFixtureUpdate("advance", in: app)
+        XCTAssertEqual(app.buttons["fixture.advance"].value as? String, "32")
         XCTAssertTrue(resume.exists)
         XCTAssertTrue(app.buttons[identifier].isHittable, "Playback must not take over browsing")
         resume.tap()
         XCTAssertFalse(resume.exists)
         XCTAssertTrue(app.buttons["fullLyrics.line.32"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["fullLyrics.line.32"].isHittable)
-        app.buttons["fixture.advance"].tap()
-        XCTAssertTrue(app.buttons["fullLyrics.line.42"].waitForExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["fullLyrics.line.42"].isHittable)
-        list.swipeDown(velocity: .slow)
+        XCTAssertEqual(app.buttons["fullLyrics.line.32"].frame.midY, list.frame.midY, accuracy: 12)
+        sendFixtureUpdate("advance", in: app)
+        XCTAssertEqual(app.buttons["fixture.advance"].value as? String, "42")
+        let target = app.buttons["fullLyrics.line.42"]
+        let reached = target.waitForExistence(timeout: 3)
+        attach(app, "lyrics-follow-second-jump")
+        XCTAssertTrue(reached)
+        XCTAssertTrue(target.isHittable)
+        XCTAssertTrue(target.isSelected)
+        XCTAssertEqual(target.frame.midY, list.frame.midY, accuracy: 12)
+        dragLyrics(list, in: app, down: true)
         XCTAssertTrue(resume.waitForExistence(timeout: 3))
-        app.buttons["fixture.track"].tap()
+        sendFixtureUpdate("track", in: app)
         XCTAssertFalse(resume.exists)
         XCTAssertTrue(app.buttons["fullLyrics.line.3"].waitForExistence(timeout: 3))
         XCTAssertTrue(app.buttons["fullLyrics.line.3"].isHittable)
@@ -71,7 +165,7 @@ final class LyricsReadingUITests: XCTestCase {
         let app = launch()
         let list = app.scrollViews["fullLyrics.list"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
-        list.swipeUp(velocity: .slow)
+        dragLyrics(list, in: app)
         XCTAssertTrue(app.buttons["fullLyrics.returnToCurrent"].waitForExistence(timeout: 3))
         XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "0")
         let row = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'fullLyrics.line.'"))
@@ -80,6 +174,93 @@ final class LyricsReadingUITests: XCTestCase {
         row?.tap()
         XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "1")
         attach(app, "lyrics-real-single-seek")
+    }
+
+    func testSecondaryRetryAndProgressKeepBrowsingAnchorAndNeverSeek() throws {
+        for (language, expected) in [("zh-Hans", "重试翻译"), ("en", "Retry Translation")] {
+            let app = launch(["--secondary-status","-appLanguage",language])
+            let retry = app.buttons["fullLyrics.retry.translation"]
+            XCTAssertTrue(retry.waitForExistence(timeout: 5))
+            XCTAssertTrue(retry.isHittable)
+            XCTAssertEqual(retry.label,expected)
+            XCTAssertGreaterThanOrEqual(retry.frame.height,44)
+            XCTAssertFalse(app.buttons["fullLyrics.retry.romanization"].exists)
+            attach(app, "lyrics-retry-\(language)")
+            retry.tap()
+            let first = app.staticTexts.matching(NSPredicate(format:"label CONTAINS '12/120'")).firstMatch
+            XCTAssertTrue(first.waitForExistence(timeout:3))
+            XCTAssertFalse(retry.exists)
+            let list = app.scrollViews["fullLyrics.list"]
+            dragLyrics(list, in:app)
+            let resume = app.buttons["fullLyrics.returnToCurrent"]
+            XCTAssertTrue(resume.waitForExistence(timeout:3))
+            let viewport = list.frame
+            let anchor = try XCTUnwrap(app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'fullLyrics.line.'"))
+                .allElementsBoundByIndex.first {
+                    $0.isHittable && $0.frame.minY >= viewport.minY && $0.frame.maxY <= viewport.maxY
+                })
+            let id = anchor.identifier
+            let previous = anchor.frame.minY
+            sendFixtureUpdate("advance", in: app)
+            let next = app.staticTexts.matching(NSPredicate(format:"label CONTAINS '24/120'")).firstMatch
+            XCTAssertTrue(next.waitForExistence(timeout:3))
+            XCTAssertTrue(resume.exists)
+            XCTAssertEqual(app.buttons[id].frame.minY,previous,accuracy:3)
+            XCTAssertEqual(app.staticTexts["fixture.seeks"].label,"0")
+            attach(app, "lyrics-progress-\(language)")
+            app.terminate()
+        }
+    }
+
+    func testEnglishDisplayModesAreFullyRenderedAndDoNotSeek() throws {
+        let app = launch(["--secondary-status", "-appLanguage", "en"])
+        let retry = app.buttons["fullLyrics.retry.translation"]
+        XCTAssertTrue(retry.waitForExistence(timeout: 5))
+        // A segmented picker can expose the full accessibility label even if
+        // its visible label has been truncated. Check the pixels as well.
+        try assertRendered("Romanization", in: app)
+        let modes = ["original", "originalTranslation", "originalRomanization", "originalTranslationRomanization"]
+        let buttons = modes.map { app.buttons["fullLyrics.mode." + $0] }
+        let labels = ["Original", "Translation", "Romanization", "All"]
+        let font = UIFont.systemFont(ofSize: 15, weight: .medium) // .subheadline at the fixture's .large size
+        for (i, button) in buttons.enumerated() {
+            XCTAssertTrue(button.isHittable, labels[i])
+            XCTAssertEqual(button.label, labels[i])
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+            let labelWidth = (labels[i] as NSString).size(withAttributes: [.font: font]).width
+            XCTAssertGreaterThanOrEqual(button.frame.width, labelWidth + 6, labels[i])
+            if i > 0 { XCTAssertGreaterThanOrEqual(button.frame.minX, buttons[i-1].frame.maxX) }
+        }
+        XCTAssertTrue(buttons[3].isSelected)
+        for i in [2, 1, 0, 3] {
+            buttons[i].tap()
+            XCTAssertTrue(buttons[i].isSelected, labels[i])
+            XCTAssertEqual(buttons.filter { $0.isSelected }.count, 1)
+            XCTAssertEqual(retry.exists, i == 1 || i == 3)
+            XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "0")
+            if i == 2 { attach(app, "lyrics-romanization-en") }
+        }
+    }
+
+    func testNarrowAndLargerTypeMenusStillSelectRomanization() {
+        for (flag, name) in [("--large-type", "large"), ("--narrow-lyrics", "narrow")] {
+            let app = launch([flag, "--secondary-status", "-appLanguage", "en"])
+            let control = app.buttons["fullLyrics.displayMode"]
+            XCTAssertTrue(control.waitForExistence(timeout: 5))
+            XCTAssertTrue(control.isHittable)
+            XCTAssertGreaterThanOrEqual(control.frame.height, 44)
+            XCTAssertTrue(app.buttons["fullLyrics.retry.translation"].exists)
+            control.tap()
+            let option = app.buttons["Romanization"].firstMatch
+            XCTAssertTrue(option.waitForExistence(timeout: 3))
+            option.tap()
+            XCTAssertTrue(app.buttons["fullLyrics.retry.translation"].waitForNonExistence(timeout: 3))
+            XCTAssertEqual(control.value as? String, "Romanization")
+            XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "0")
+            attach(app, "lyrics-\(name)-romanization-en")
+            app.terminate()
+        }
     }
 
     func testStatisticsExplanationRendersInChineseAndEnglish() {
@@ -100,11 +281,11 @@ final class LyricsReadingUITests: XCTestCase {
         let list = app.scrollViews["fullLyrics.list"]
         XCTAssertTrue(list.waitForExistence(timeout: 5))
         XCTAssertTrue(list.isHittable)
-        list.swipeUp(velocity: .slow)
+        dragLyrics(list, in: app)
         let resume = app.buttons["fullLyrics.returnToCurrent"]
         XCTAssertTrue(resume.waitForExistence(timeout: 3), "The inner lyric gesture must enter browsing")
         let page = app.scrollViews["fullLyrics.page"]
-        if !resume.isHittable {
+        if !resume.isHittable || !page.frame.intersection(app.frame).contains(resume.frame) {
             // Start outside the inner list to move the surrounding compact page.
             let start = page.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.85))
             let end = page.coordinate(withNormalizedOffset: CGVector(dx: 0.01, dy: 0.25))
@@ -113,7 +294,8 @@ final class LyricsReadingUITests: XCTestCase {
         XCTAssertTrue(resume.isHittable, "Return must remain reachable at accessibility text sizes")
         XCTAssertGreaterThanOrEqual(resume.frame.height, 44)
         resume.tap()
-        XCTAssertFalse(resume.exists)
+        // Observe the completed SwiftUI render after the animated return.
+        XCTAssertTrue(resume.waitForNonExistence(timeout: 3))
         XCTAssertEqual(app.staticTexts["fixture.seeks"].label, "0")
         attach(app, "lyrics-accessibility-real-inner-drag-return")
     }

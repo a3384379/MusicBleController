@@ -1,10 +1,8 @@
 package com.example.controllerapp.service
 
 import android.annotation.SuppressLint
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.Manifest
 import android.bluetooth.BluetoothManager
@@ -15,7 +13,6 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
-import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -26,22 +23,20 @@ import com.example.controllerapp.ControllerApplication
 import com.example.controllerapp.ControllerCommandGateway
 import com.example.controllerapp.ControllerRepository
 import com.example.controllerapp.ControllerServiceActions
-import com.example.controllerapp.MainActivity
 import com.example.controllerapp.ble.BleGattTransport
 import com.example.controllerapp.ble.BleGattTransportListener
 import com.example.controllerapp.classicbluetooth.RfcommServerManager
 import com.example.controllerapp.model.ConnectionHealth
 import com.example.controllerapp.model.ConnectionPhase
-import com.example.controllerapp.model.PlaybackState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -51,17 +46,17 @@ class ControllerConnectionService :
     ControllerServiceActions {
 
     private val binder = LocalBinder()
+    private val notifications by lazy { ControllerNotificationFactory(this) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private lateinit var repository: ControllerRepository
     private lateinit var commands: ControllerCommandGateway
+    private val connectedCommands get() = commands.takeIf { repository.connection.value.connected }
     private lateinit var transport: BleGattTransport
     private lateinit var mediaSession: MediaSessionCompat
-    private var rfcommManager: RfcommServerManager? = null
+    @Volatile private var rfcommManager: RfcommServerManager? = null
     private var reconnectJob: Job? = null
     private var reconnectAttempt = 0
     private var manualStop = false
-    private var healthProbeAtMs = 0L
-    private var healthFailures = 0
 
     inner class LocalBinder : Binder() {
         val service: ControllerConnectionService
@@ -77,7 +72,7 @@ class ControllerConnectionService :
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            buildBootstrapNotification(),
+            notifications.bootstrap(),
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
             } else {
@@ -108,9 +103,9 @@ class ControllerConnectionService :
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_PREVIOUS -> commands.previous()
-            ACTION_PLAY_PAUSE -> commands.playPause()
-            ACTION_NEXT -> commands.next()
+            ACTION_PREVIOUS -> connectedCommands?.previous()
+            ACTION_PLAY_PAUSE -> connectedCommands?.playPause()
+            ACTION_NEXT -> connectedCommands?.next()
             ACTION_RECONNECT -> requestReconnect("notification", forceScan = false)
             ACTION_STOP -> stopConnection()
         }
@@ -125,6 +120,9 @@ class ControllerConnectionService :
         repository.attachServiceActions(null)
         stopRfcommOnly()
         transport.close()
+        if (repository.connection.value.phase != ConnectionPhase.DISCONNECTED) {
+            repository.updateConnectionPhase(ConnectionPhase.DISCONNECTED, reason = "service stopped")
+        }
         mediaSession.release()
         scope.cancel()
         super.onDestroy()
@@ -145,22 +143,12 @@ class ControllerConnectionService :
     override fun onReady(deviceName: String, address: String, mtu: Int) {
         reconnectJob?.cancel()
         reconnectAttempt = 0
-        healthProbeAtMs = 0L
-        healthFailures = 0
         repository.onTransportReady(deviceName, address, mtu)
         scope.launch { repository.preferences.setSavedDeviceAddress(address) }
     }
 
     override fun onNotification(value: ByteArray) {
-        healthProbeAtMs = 0L
-        healthFailures = 0
-        repository.handleNotification(value)
-    }
-
-    override fun onNotifyActivity() {
-        healthProbeAtMs = 0L
-        healthFailures = 0
-        repository.markNotifyActivity()
+        repository.handleOwnedNotification(value)
     }
 
     override fun onWriteResult(success: Boolean, payload: ByteArray) {
@@ -216,8 +204,9 @@ class ControllerConnectionService :
             bluetoothAdapter = adapter,
             logger = { repository.logStore.append("[RFCOMM] $it") },
             onMessageReceived = { message ->
-                repository.markNotifyActivity()
-                repository.handleNotification(message.toByteArray(Charsets.UTF_8))
+                if (rfcommManager === manager) {
+                    repository.handleOwnedNotification(message.toByteArray(Charsets.UTF_8))
+                }
             },
             onConnectionChanged = connectionChanged@{ connected ->
                 if (rfcommManager !== manager) return@connectionChanged
@@ -299,38 +288,30 @@ class ControllerConnectionService :
 
     private fun startHealthMonitor() {
         scope.launch {
+            // Single writer for probe counters. Callbacks only update the heartbeat.
+            val watchdog = NotifyWatchdog()
             while (true) {
                 delay(5_000L)
                 val connection = repository.connection.value
-                if (!connection.connected) {
-                    healthProbeAtMs = 0L
-                    healthFailures = 0
-                    continue
-                }
-                val now = SystemClock.elapsedRealtime()
-                val silentFor = now - connection.lastNotifyElapsedMs
-                val threshold = if (repository.playback.value.isPlaying) 15_000L else 30_000L
-                if (silentFor < threshold) {
-                    healthProbeAtMs = 0L
-                    healthFailures = 0
-                    continue
-                }
-                if (healthProbeAtMs == 0L) {
-                    repository.markHealth(ConnectionHealth.SUSPECT, "notify silent")
-                    repository.healthProbe()
-                    healthProbeAtMs = now
-                    continue
-                }
-                if (now - healthProbeAtMs >= 5_000L) {
-                    healthFailures += 1
-                    if (healthFailures >= 2) {
+                val lastNotify = repository.lastNotifyElapsedMs
+                val action = watchdog.poll(connection, repository.playback.value.isPlaying,
+                    lastNotify, SystemClock.elapsedRealtime())
+                if (action == NotifyWatchdog.Action.NONE ||
+                    lastNotify != repository.lastNotifyElapsedMs ||
+                    connection.generation != repository.connection.value.generation ||
+                    !repository.connection.value.connected) continue
+                when (action) {
+                    NotifyWatchdog.Action.PROBE -> {
+                        repository.markHealth(ConnectionHealth.SUSPECT, "notify silent")
+                        repository.healthProbe()
+                    }
+                    NotifyWatchdog.Action.RETRY -> repository.healthProbe()
+                    NotifyWatchdog.Action.RECONNECT -> {
                         repository.markHealth(ConnectionHealth.STALE, "health probe timeout")
                         repository.recordSelfHealing("连续两次健康探测失败，重建当前 BLE 连接")
                         requestReconnect("health probe timeout", forceScan = false)
-                    } else {
-                        repository.healthProbe()
-                        healthProbeAtMs = now
                     }
+                    NotifyWatchdog.Action.NONE -> Unit
                 }
             }
         }
@@ -340,23 +321,23 @@ class ControllerConnectionService :
         mediaSession = MediaSessionCompat(this, "SonyController").apply {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
-                    commands.playPause()
+                    connectedCommands?.playPause()
                 }
 
                 override fun onPause() {
-                    commands.playPause()
+                    connectedCommands?.playPause()
                 }
 
                 override fun onSkipToPrevious() {
-                    commands.previous()
+                    connectedCommands?.previous()
                 }
 
                 override fun onSkipToNext() {
-                    commands.next()
+                    connectedCommands?.next()
                 }
 
                 override fun onSeekTo(pos: Long) {
-                    commands.seekTo(pos)
+                    connectedCommands?.seekTo(pos)
                 }
             })
             isActive = true
@@ -364,106 +345,31 @@ class ControllerConnectionService :
     }
 
     @SuppressLint("MissingPermission")
-    @OptIn(FlowPreview::class)
     private fun observeNotificationState() {
         scope.launch {
             combine(
                 repository.connection,
                 repository.playback,
-                repository.artwork
-            ) { _, _, _ -> Unit }.debounce(NOTIFICATION_UPDATE_DEBOUNCE_MS).collect {
-                val notification = buildNotification()
-                runCatching {
-                    NotificationManagerCompat.from(this@ControllerConnectionService)
-                        .notify(NOTIFICATION_ID, notification)
+                repository.artwork.map { it.bitmap }.distinctUntilChanged(),
+                ::ControllerMediaFrame
+            ).collectMediaChanges { frame, changes ->
+                if (changes.playback) {
+                    mediaSession.setPlaybackState(frame.sessionState(SystemClock.elapsedRealtime()))
+                }
+                if (changes.metadata) updateMetadata(frame)
+                if (changes.notification) {
+                    val notification = notifications.build(frame.notification, mediaSession.sessionToken)
+                    runCatching {
+                        NotificationManagerCompat.from(this@ControllerConnectionService)
+                            .notify(NOTIFICATION_ID, notification)
+                    }
                 }
             }
         }
     }
 
-    private fun buildNotification(): Notification {
-        val playback = repository.playback.value
-        updateMediaSession(playback)
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val previous = actionIntent(ACTION_PREVIOUS, 1)
-        val playPause = actionIntent(ACTION_PLAY_PAUSE, 2)
-        val next = actionIntent(ACTION_NEXT, 3)
-        val reconnect = actionIntent(ACTION_RECONNECT, 4)
-        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle(
-                playback.title.takeUnless { it == "-" }
-                    ?: if (repository.connection.value.connected) "等待 QQ 音乐播放" else "Sony 未连接"
-            )
-            .setContentText(playback.artist.takeUnless { it == "-" } ?: connectionSubtitle())
-            .setContentIntent(openIntent)
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .setStyle(
-                androidx.media.app.NotificationCompat.MediaStyle()
-                    .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2)
-            )
-        repository.artwork.value.bitmap?.let(builder::setLargeIcon)
-        if (repository.connection.value.connected) {
-            builder
-                .addAction(android.R.drawable.ic_media_previous, "上一首", previous)
-                .addAction(
-                    if (playback.isPlaying) android.R.drawable.ic_media_pause
-                    else android.R.drawable.ic_media_play,
-                    if (playback.isPlaying) "暂停" else "播放",
-                    playPause
-                )
-                .addAction(android.R.drawable.ic_media_next, "下一首", next)
-        } else {
-            builder.addAction(android.R.drawable.stat_sys_data_bluetooth, "重新连接", reconnect)
-        }
-        return builder.build()
-    }
-
-    private fun buildBootstrapNotification(): Notification {
-        val openIntent = PendingIntent.getActivity(
-            this,
-            0,
-            Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("正在连接 Sony")
-            .setContentText("QQ 音乐控制服务正在启动")
-            .setContentIntent(openIntent)
-            .setOnlyAlertOnce(true)
-            .setOngoing(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
-            .build()
-    }
-
-    private fun updateMediaSession(playback: PlaybackState) {
-        val state = if (playback.isPlaying) {
-            PlaybackStateCompat.STATE_PLAYING
-        } else {
-            PlaybackStateCompat.STATE_PAUSED
-        }
-        mediaSession.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(
-                    PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                        PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
-                        PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
-                        PlaybackStateCompat.ACTION_SEEK_TO
-                )
-                .setState(state, repository.displayedPositionMs(), if (playback.isPlaying) 1f else 0f)
-                .build()
-        )
+    private fun updateMetadata(frame: ControllerMediaFrame) {
+        val playback = frame.playback
         mediaSession.setMetadata(
             MediaMetadataCompat.Builder()
                 .putString(MediaMetadataCompat.METADATA_KEY_TITLE, playback.title)
@@ -471,7 +377,7 @@ class ControllerConnectionService :
                 .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, playback.album)
                 .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, playback.durationMs)
                 .apply {
-                    repository.artwork.value.bitmap?.let {
+                    frame.bitmap?.let {
                         putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, it)
                     }
                 }
@@ -479,30 +385,10 @@ class ControllerConnectionService :
         )
     }
 
-    private fun connectionSubtitle(): String {
-        val state = repository.connection.value
-        return when (state.phase) {
-            ConnectionPhase.SCANNING -> "正在查找 Sony"
-            ConnectionPhase.CONNECTING,
-            ConnectionPhase.DISCOVERING,
-            ConnectionPhase.SUBSCRIBING,
-            ConnectionPhase.RECONNECTING -> "正在连接 Sony"
-            else -> state.lastReconnectReason.ifBlank { "点击重新连接" }
-        }
-    }
-
-    private fun actionIntent(action: String, requestCode: Int): PendingIntent =
-        PendingIntent.getService(
-            this,
-            requestCode,
-            Intent(this, ControllerConnectionService::class.java).setAction(action),
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val channel = NotificationChannel(
-            CHANNEL_ID,
+            ControllerNotificationFactory.CHANNEL_ID,
             "Sony 播放控制",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
@@ -518,8 +404,24 @@ class ControllerConnectionService :
         const val ACTION_NEXT = "com.example.controllerapp.action.NEXT"
         const val ACTION_RECONNECT = "com.example.controllerapp.action.RECONNECT"
         const val ACTION_STOP = "com.example.controllerapp.action.STOP"
-        private const val CHANNEL_ID = "sony_controller_connection"
         private const val NOTIFICATION_ID = 8201
-        private const val NOTIFICATION_UPDATE_DEBOUNCE_MS = 250L
     }
+}
+
+internal fun ControllerMediaFrame.sessionState(nowElapsedMs: Long): PlaybackStateCompat {
+    val playing = notification.isPlaying
+    val actions = if (notification.connected) {
+        PlaybackStateCompat.ACTION_PLAY_PAUSE or
+            PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
+            PlaybackStateCompat.ACTION_SEEK_TO
+    } else 0L
+    return PlaybackStateCompat.Builder()
+        .setActions(actions)
+        .setState(
+            if (playing) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED,
+            playback.displayedPositionMs(nowElapsedMs),
+            if (playing) 1f else 0f
+        )
+        .build()
 }

@@ -5,6 +5,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BleLinkProfileTest {
+    @org.junit.Test fun bulkWindowsAreIndependentAndOptIn() {
+        val profile = BleLinkProfile(185, true, true)
+        val peer = BleLinkProfile(185)
+        val h = BleLinkProfile.PayloadKind.HISTORY
+        val t = BleLinkProfile.PayloadKind.SECONDARY
+        repeat(120) { profile.recordSuccess(h, 1); peer.recordSuccess(h, 1) }
+        check(profile.delayFor(h, 20) == 10L && peer.delayFor(h, 20) == 20L)
+        check(profile.delayFor(t, 20) == 20L)
+        repeat(20) { profile.recordSuccess(t, 2) }
+        profile.recordFailure(h)
+        check(profile.delayFor(h, 20) == 20L && profile.delayFor(t, 20) == 18L)
+        repeat(10) { profile.recordSuccess(h, 130) }
+        check(profile.delayFor(h, 20) == 30L)
+        profile.updateMtu(247)
+        check(profile.delayFor(h, 20) == 20L && profile.delayFor(t, 20) == 20L)
+    }
+
     @Test
     fun failureAndSlowCallbackBackOffOnlyTheirPayloadKind() {
         val profile = BleLinkProfile(initialMtu = 185)

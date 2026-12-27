@@ -226,7 +226,7 @@ struct PreferencesView: View {
             )
             actionButton("同步播放历史", "arrow.clockwise") {
                 guard !bleManager.isPlaybackHistorySyncing else { return }
-                bleManager.syncPlaybackHistory()
+                bleManager.syncPlaybackHistory(previewFirst: true)
                 actionStatus = AppLocalization.string("已请求同步播放历史")
             }
             actionButton("清理增强封面缓存", "photo.badge.minus") {

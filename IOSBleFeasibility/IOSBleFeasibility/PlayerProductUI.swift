@@ -296,6 +296,18 @@ final class FullLyricsBrowseGeometry {
                                         viewportGlobalMinY: viewportGlobalMinY)
     }
 
+    func followOffset(for target: FullLyricsFollowTarget) -> CGFloat? {
+        guard identity == target.identity, let id = target.lineID,
+              let snapshot = snapshots[target.layout],
+              snapshot.viewport.height.isFinite, snapshot.viewport.height > 0,
+              let row = snapshot.frames[id], row.height > 0, row.midY.isFinite,
+              row.minY < snapshot.viewport.maxY, row.maxY > snapshot.viewport.minY else { return nil }
+        // Lazy stacks may retain measurements of prefetched rows outside
+        // the current viewport. Never use those estimates as absolute targets.
+        if row.height >= snapshot.viewport.height { return max(0, row.minY) }
+        return max(0, row.midY - snapshot.viewport.height / 2)
+    }
+
     func readingAnchor(for identity: String, layoutKey: FullLyricsLayoutKey = .default) -> FullLyricsReadingAnchor? {
         guard self.identity == identity, let snapshot = snapshots[layoutKey], snapshot.viewport.height > 0 else { return nil }
         let completeRows = snapshot.frames.filter { _, frame in
@@ -402,6 +414,21 @@ struct FullLyricsLayoutKey: Hashable {
     static let `default` = FullLyricsLayoutKey(documentRevision: 0, mode: .original, dynamicTypeSize: .large)
 }
 
+// A five-line window can move under the same array position. Use both
+// its stable ID and its position, and animate only contiguous playback.
+struct FullLyricsFollowTarget: Equatable {
+    let identity: String
+    let layout: FullLyricsLayoutKey
+    let index: Int
+    let lineID: Int?
+
+    func shouldAnimate(from old: Self, reduceMotion: Bool) -> Bool {
+        !reduceMotion && identity == old.identity && layout == old.layout &&
+            lineID != nil && old.lineID != nil && lineID != old.lineID &&
+            index >= 0 && old.index >= 0 && abs(index - old.index) == 1
+    }
+}
+
 enum FullLyricsBrowseTime {
     static func text(timeMs: Int64) -> String? {
         guard timeMs >= 0 else { return nil }
@@ -435,7 +462,7 @@ struct FullLyricsStoreHost: View {
             albumArtImage: manager.artworkStore.state.image,
             lyrics: lines,
             lyricsIdentity: document.trackId,
-            lyricsRevision: manager.lyricsStore.documentRevision,
+            lyricsRevision: manager.lyricsStore.layoutRevision,
             currentIndex: LyricTimelineHelper.currentIndex(lines: lines, positionMs: position) ?? -1,
             positionMs: position,
             translationState: document.translationState,
@@ -448,8 +475,24 @@ struct FullLyricsStoreHost: View {
             onNext: manager.sendNext,
             onSeekToLine: manager.seekToLyricLine,
             showDiagnosticButton: preferences.appExperienceMode == .debug,
-            onShowDiagnostic: onShowDiagnostic
+            onShowDiagnostic: onShowDiagnostic,
+            onRetrySecondary: manager.retryLyricSecondary
         )
+        .onAppear {
+            manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: preferences.lyricDisplayMode)
+        }
+        .onDisappear {
+            manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: .original)
+        }
+        .onChange(of: manager.lyricsStore.documentRevision, initial: true) { _, _ in
+            if document.isCurrent {
+                manager.consumeSecondaryDisplay(trackID: document.trackId, display: preferences.lyricDisplayMode)
+            }
+        }
+        .onChange(of: preferences.lyricDisplayMode) { _, mode in
+            manager.requestFullLyricsOptionalFieldsIfNeeded(displayMode: mode)
+            if document.isCurrent { manager.consumeSecondaryDisplay(trackID: document.trackId, display: mode) }
+        }
     }
 
     private func display(_ value: String, fallback: String) -> String {

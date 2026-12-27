@@ -117,6 +117,17 @@ class PlayerAgentForegroundService : Service() {
             ACTION_STOP_QRC_WATCHER -> stopQrcWatcher()
             ACTION_START_QRC_WATCHER -> startQrcWatcher()
             ACTION_RECOVER_BLE_STACK -> recoverBleStack("manual debug", respectCooldown = false)
+            ACTION_SECONDARY_PACING -> {
+                if (applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+                    val mode = com.example.playeragent.ble.SecondaryPacer.Mode.entries
+                        .firstOrNull { it.name == intent.getStringExtra("mode") }
+                    val queue = gattServerManager?.notifyQueue
+                    if (mode != null && queue != null) {
+                        queue.setSecondaryMode(mode)
+                        log("[SecondaryPacing] requested=$mode")
+                    } else log("[SecondaryPacing] ignored invalid mode or inactive server")
+                }
+            }
             ACTION_DUMP_BLE_DIAGNOSTICS -> logBleDiagnostics("debug dump")
             ACTION_REFRESH_CURRENT_LYRIC -> refreshCurrentLyric()
             else -> {
@@ -273,6 +284,8 @@ class PlayerAgentForegroundService : Service() {
             if (manager.start()) {
                 gattServerManager = manager
                 log("[BLE-RECOVERY] add service")
+            } else {
+                manager.close("GATT open failed")
             }
         } else if (!existingGattServerManager.isStarted()) {
             log("[BLE-RECOVERY] restart existing gatt server")
@@ -905,6 +918,7 @@ class PlayerAgentForegroundService : Service() {
             "com.example.playeragent.ACTION_STOP_QRC_WATCHER"
         const val ACTION_RECOVER_BLE_STACK =
             "com.example.playeragent.ACTION_RECOVER_BLE_STACK"
+        internal const val ACTION_SECONDARY_PACING = "com.example.playeragent.debug.SECONDARY_PACING"
         const val ACTION_DUMP_BLE_DIAGNOSTICS =
             "com.example.playeragent.ACTION_DUMP_BLE_DIAGNOSTICS"
         const val ACTION_REFRESH_CURRENT_LYRIC =

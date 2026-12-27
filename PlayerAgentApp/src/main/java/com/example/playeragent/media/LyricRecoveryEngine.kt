@@ -256,7 +256,7 @@ class LyricRecoveryEngine(
 
     private fun scheduleTimerRetryLocked() {
         timerFuture?.cancel(false)
-        timerFuture = scheduler.scheduleAtFixedRate(
+        timerFuture = scheduler.scheduleWithFixedDelay(
             {
                 fireRetry("timer", bypassRetryableCooldown = false)
             },

@@ -3,6 +3,13 @@ package com.example.controllerapp.media
 import com.example.controllerapp.model.PlaybackPerformanceMode
 
 object PlaybackClockPolicy {
+    internal suspend fun tick(intervalMs: Long, publish: () -> Unit) {
+        while (true) {
+            publish()
+            kotlinx.coroutines.delay(intervalMs)
+        }
+    }
+
     fun refreshIntervalMs(
         uiVisible: Boolean,
         isPlaying: Boolean,

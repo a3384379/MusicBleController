@@ -4,14 +4,36 @@ package com.example.playeragent.ble
  * Per-connection pacing state. The profile is owned by BleNotifyQueue's serial
  * thread and is reset whenever a device reconnects or negotiates a new MTU.
  */
-internal class BleLinkProfile(initialMtu: Int) {
+internal class BleLinkProfile(
+    initialMtu: Int,
+    private val accelerateHistory: Boolean = false,
+    private var accelerateSecondary: Boolean = false
+) {
     enum class PayloadKind {
         JSON_LYRIC,
         BINARY_LYRIC,
         BINARY_ARTWORK,
+        HISTORY, SECONDARY,
         OTHER
     }
 
+    private class BulkWindow {
+        var delay = 20L
+        var consecutive = 0
+        fun success(rtt: Long) {
+            consecutive = if (rtt < FAST_CALLBACK_RTT_MS) consecutive + 1 else 0
+            if (consecutive == SUCCESS_WINDOW) {
+                delay = (delay - 2).coerceAtLeast(10L)
+                consecutive = 0
+            }
+        }
+        fun backOff() {
+            delay = (delay + FAILURE_STEP_MS).coerceIn(20L, MAX_DELAY_MS)
+            consecutive = 0
+        }
+    }
+    private var history = BulkWindow()
+    private var secondary = BulkWindow()
     var mtu: Int = initialMtu
         private set
     var jsonDelayMs: Long = JSON_INITIAL_DELAY_MS
@@ -31,7 +53,14 @@ internal class BleLinkProfile(initialMtu: Int) {
     private var binarySuccessWindow = 0
     private var artworkSuccessWindow = 0
 
+    fun resetSecondary(enabled: Boolean) {
+        secondary = BulkWindow()
+        accelerateSecondary = enabled
+    }
+
     fun reset(newMtu: Int = mtu) {
+        history = BulkWindow()
+        secondary = BulkWindow()
         mtu = newMtu
         jsonDelayMs = JSON_INITIAL_DELAY_MS
         binaryDelayMs = BINARY_INITIAL_DELAY_MS
@@ -55,6 +84,8 @@ internal class BleLinkProfile(initialMtu: Int) {
             PayloadKind.JSON_LYRIC -> jsonDelayMs
             PayloadKind.BINARY_LYRIC -> binaryDelayMs
             PayloadKind.BINARY_ARTWORK -> artworkDelayMs
+            PayloadKind.HISTORY -> if (accelerateHistory) history.delay else fallbackMs
+            PayloadKind.SECONDARY -> if (accelerateSecondary) secondary.delay else fallbackMs
             PayloadKind.OTHER -> fallbackMs
         }
     }
@@ -104,6 +135,8 @@ internal class BleLinkProfile(initialMtu: Int) {
                     artworkSuccessWindow = 0
                 }
             }
+            PayloadKind.HISTORY -> history.success(callbackRttMs)
+            PayloadKind.SECONDARY -> secondary.success(callbackRttMs)
             PayloadKind.OTHER -> Unit
         }
     }
@@ -125,6 +158,8 @@ internal class BleLinkProfile(initialMtu: Int) {
             PayloadKind.BINARY_ARTWORK -> {
                 artworkDelayMs = (artworkDelayMs + FAILURE_STEP_MS).coerceAtMost(MAX_DELAY_MS)
             }
+            PayloadKind.HISTORY -> history.backOff()
+            PayloadKind.SECONDARY -> secondary.backOff()
             PayloadKind.OTHER -> Unit
         }
     }
@@ -134,6 +169,8 @@ internal class BleLinkProfile(initialMtu: Int) {
             PayloadKind.JSON_LYRIC -> jsonSuccessWindow = 0
             PayloadKind.BINARY_LYRIC -> binarySuccessWindow = 0
             PayloadKind.BINARY_ARTWORK -> artworkSuccessWindow = 0
+            PayloadKind.HISTORY -> history.consecutive = 0
+            PayloadKind.SECONDARY -> secondary.consecutive = 0
             PayloadKind.OTHER -> Unit
         }
     }

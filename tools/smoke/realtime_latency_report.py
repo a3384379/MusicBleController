@@ -111,6 +111,8 @@ class Event:
     cache_source: Optional[str] = None
     failure_reason: Optional[str] = None
     source_line: int = 0
+    gatt_call_us: Optional[int] = None
+    monitor_wait_us: Optional[int] = None
 
     def as_dict(self) -> dict:
         return {
@@ -137,6 +139,8 @@ class Event:
             "cacheSource": self.cache_source,
             "failureReason": self.failure_reason,
             "sourceLine": self.source_line,
+            "gattCallUs": self.gatt_call_us,
+            "monitorWaitUs": self.monitor_wait_us,
         }
 
 
@@ -181,6 +185,8 @@ def parse_trace_line(line: str, source_line: int = 0) -> Optional[Event]:
         payload_type=_optional_text(fields.get("payloadType")),
         queue_wait_ms=_optional_int(fields.get("queueWaitMs")),
         processing_ms=_optional_int(fields.get("processingMs")),
+        gatt_call_us=_optional_int(fields.get("gattCallUs")),
+        monitor_wait_us=_optional_int(fields.get("monitorWaitUs")),
         chunk_index=_optional_int(fields.get("chunkIndex")),
         chunk_count=_optional_int(fields.get("chunkCount")),
         result=_optional_text(fields.get("result")),
@@ -1336,6 +1342,18 @@ def analyze(
         metric_samples[name] = values
         metrics[name] = summarize(values, missing)
 
+    # Only the local Sony calls are timed in microseconds. Never substitute RTT,
+    # mix units with the SLOs or classify legacy logs as failed transitions.
+    gatt_diagnostics = {}
+    for name, stages, attribute in [
+        ("writeMonitorWait", {"commandWriteResponse"}, "monitor_wait_us"),
+        ("writeResponseCall", {"commandWriteResponse"}, "gatt_call_us"),
+        ("notifySubmission", {"notifyCallback", "notifyRejected", "notifyTimeout"}, "gatt_call_us"),
+    ]:
+        observed = [getattr(e, attribute) for e in events if e.side == "sony" and e.stage in stages]
+        valid = [value for value in observed if value is not None and value >= 0]
+        gatt_diagnostics[name] = summarize(valid, len(observed) - len(valid))
+
     direct_specs = {
         "notifyQueueWaitMs": ("sony", {"notifyDequeued"}, "queue_wait_ms"),
         "iOSDecodeDurationMs": ("ios", {"playbackDecodeEnd"}, "processing_ms"),
@@ -1425,6 +1443,7 @@ def analyze(
         "sideCounts": dict(Counter(event.side for event in events)),
         "stageCounts": dict(Counter(event.stage for event in events)),
         "metrics": metrics,
+        "gattDiagnosticsUs": gatt_diagnostics,
         "t0Samples": t0_samples,
         "categories": classifications,
         "diagnostics": dict(sorted(categories.items())),
@@ -1452,6 +1471,13 @@ def render_summary(report: dict) -> str:
             f"| {name} | {metric['count']} | {value('p50')} | {value('p95')} | "
             f"{value('p99')} | {value('max')} | {metric['missing']} |"
         )
+    if report.get("gattDiagnosticsUs"):
+        lines.extend(("", "## Sony GATT timings (microseconds)", "",
+                      "| Operation | Count | P50 | P95 | Max | Missing |",
+                      "|---|---:|---:|---:|---:|---:|"))
+        for name, timing in report["gattDiagnosticsUs"].items():
+            cells = ["-" if timing[k] is None else f"{timing[k]:.1f}" for k in ("p50", "p95", "max")]
+            lines.append(f"| {name} | {timing['count']} | " + " | ".join(cells) + f" | {timing['missing']} |")
     lines.extend(("", "## Diagnostic categories", ""))
     if report["categories"]:
         lines.extend(f"- {key}: {value}" for key, value in report["categories"].items())

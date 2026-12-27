@@ -27,7 +27,8 @@ class PlaybackHistoryCoordinator(
     dispatcher: CoroutineDispatcher,
     private val timeoutMs: Long = 8_000L,
     private val send: (String, JSONObject) -> Boolean,
-    private val log: (String) -> Unit = {}
+    private val log: (String) -> Unit = {},
+    private val newRequestId: () -> String = { "h-${requestSequence.incrementAndGet().toString(36)}" }
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val operations = Channel<Operation>(Channel.UNLIMITED)
@@ -68,7 +69,17 @@ class PlaybackHistoryCoordinator(
         enqueue { token -> refreshWindow(token) }
     }
 
-    fun sync() = enqueue { token ->
+    // Only used during a cold sync. Preview rows never seed either durable cursor.
+    private var latestPreview = emptyList<PlaybackHistorySession>()
+    private var coldCommitted: List<PlaybackHistorySession>? = null
+
+    private fun discardPreview() {
+        coldCommitted?.let { rows -> _state.update { it.copy(sessions = rows) } }
+        latestPreview = emptyList()
+        coldCommitted = null
+    }
+
+    fun sync(previewFirst: Boolean = false) = enqueue { token ->
         if (_state.value.loading || _state.value.clearing) return@enqueue
         if (!publish(token) { it.copy(loading = true, status = "正在同步历史", failedRanges = emptySet()) }) return@enqueue
         historyFailureReason = null
@@ -78,7 +89,10 @@ class PlaybackHistoryCoordinator(
         refreshWindow(token)
         if (!isCurrent(token)) return@enqueue
         val cursor = dao.cursor() ?: HistoryCursorEntity()
-        requestSince(cursor.sinceSessionId, token)
+        if (previewFirst && cursor.sinceSessionId == 0L && _state.value.sessions.isEmpty() &&
+            dao.latestSessionId() == null
+        ) request(RequestKind.HEAD, token = token)
+        else requestSince(cursor.sinceSessionId, token)
     }
 
     fun loadMore() = enqueue { token ->
@@ -117,6 +131,7 @@ class PlaybackHistoryCoordinator(
     fun clear() = synchronized(entryGate) {
         if (closed) return@synchronized
         epoch.incrementAndGet()
+        discardPreview()
         val clearId = clearGeneration.incrementAndGet()
         _state.update { it.copy(loading = false, clearing = true, status = "正在清理本地历史") }
         operations.trySend(Operation(null) {
@@ -147,6 +162,7 @@ class PlaybackHistoryCoordinator(
     fun invalidate(reason: String) = synchronized(entryGate) {
         if (closed) return@synchronized
         epoch.incrementAndGet()
+        discardPreview()
         _state.update { it.copy(loading = false, status = "$reason，已保留本地历史，可重试") }
         enqueue { token ->
             synchronized(entryGate) {
@@ -211,11 +227,12 @@ class PlaybackHistoryCoordinator(
     private fun request(kind: RequestKind, cursor: Long = 0L, range: String? = null, token: Long) = synchronized(entryGate) {
         if (!isCurrent(token)) return@synchronized
         resetRequest()
-        val request = Request("h-${requestSequence.incrementAndGet().toString(36)}", kind, cursor, range, token)
+        val request = Request(newRequestId(), kind, cursor, range, token)
         active = request
         val extra = JSONObject().put("requestId", request.id)
         when (kind) {
             RequestKind.SINCE -> extra.put("afterSessionId", cursor).put("limit", REMOTE_PAGE_SIZE)
+            RequestKind.HEAD -> extra.put("limit", REMOTE_PAGE_SIZE)
             RequestKind.PAGE -> extra.put("beforeSessionId", cursor).put("limit", REMOTE_PAGE_SIZE)
             RequestKind.STATS -> extra.put("range", range)
         }
@@ -229,7 +246,7 @@ class PlaybackHistoryCoordinator(
         }
         // Absolute per-request deadline. Duplicate start/chunk traffic cannot extend it.
         timeout = scope.launch {
-            delay(timeoutMs)
+            delay(if (kind == RequestKind.HEAD) minOf(timeoutMs, 4_000L) else timeoutMs)
             enqueue {
                 if (active === request && isCurrent(request.epoch)) {
                     timeout = null
@@ -308,6 +325,19 @@ class PlaybackHistoryCoordinator(
             return fail(request, "历史记录内容无效")
         }
         val hasMore = value.getBoolean("hasMore")
+        if (request.kind == RequestKind.HEAD) {
+            if (sessions.zipWithNext().any { (a, b) -> a.sessionId <= b.sessionId } ||
+                if (sessions.isEmpty()) hasMore || !value.isNull("nextBeforeSessionId")
+                else value.optLong("nextBeforeSessionId") != sessions.last().sessionId
+            ) return fail(request, "历史预览游标无效")
+            publish(request.epoch) {
+                latestPreview = sessions
+                coldCommitted = emptyList()
+                it.copy(sessions = sessions)
+            }
+            requestSince(request.cursor, request.epoch)
+            return
+        }
         val cursor = dao.cursor() ?: HistoryCursorEntity()
         if (!isCurrent(request.epoch)) return
         val updated: HistoryCursorEntity
@@ -363,7 +393,17 @@ class PlaybackHistoryCoordinator(
                 })
             }
         } else {
-            refreshWindow(request.epoch)
+            if (coldCommitted != null) {
+                val committed = dao.readBefore(Long.MAX_VALUE, LOCAL_PAGE_SIZE).map(PlaybackHistoryEntity::toModel)
+                publish(request.epoch) {
+                    coldCommitted = if (hasMore) committed else null
+                    if (!hasMore) latestPreview = emptyList()
+                    val shown = (committed + latestPreview).distinctBy { row -> row.sessionId }
+                        .sortedByDescending { row -> row.sessionId }.take(LOCAL_PAGE_SIZE)
+                    it.copy(sessions = shown)
+                }
+                updateHasMore(request.epoch)
+            } else refreshWindow(request.epoch)
             if (!isCurrent(request.epoch)) return
             if (hasMore) requestSince(next, request.epoch) else requestNextStat(request.epoch)
         }
@@ -373,10 +413,13 @@ class PlaybackHistoryCoordinator(
         if (active !== request || !isCurrent(request.epoch)) return@synchronized
         resetRequest()
         log("[History] failed type=${request.kind.responseType} range=${request.range} reason=$reason")
-        if (request.kind == RequestKind.STATS) {
+        if (request.kind == RequestKind.HEAD) {
+            requestSince(request.cursor, request.epoch)
+        } else if (request.kind == RequestKind.STATS) {
             _state.update { it.copy(failedRanges = it.failedRanges + requireNotNull(request.range)) }
             requestNextStat(request.epoch)
         } else if (request.kind == RequestKind.SINCE) {
+            discardPreview()
             historyFailureReason = reason
             _state.update { it.copy(status = "$reason，已保留本地历史") }
             requestNextStat(request.epoch)
@@ -456,6 +499,7 @@ class PlaybackHistoryCoordinator(
 
     private enum class RequestKind(val command: String, val responseType: String) {
         SINCE("GET_PLAY_HISTORY_SINCE", "playHistorySince"),
+        HEAD("GET_PLAY_HISTORY_PAGE", "playHistoryPage"),
         PAGE("GET_PLAY_HISTORY_PAGE", "playHistoryPage"),
         STATS("GET_PLAY_STATS", "playStats")
     }

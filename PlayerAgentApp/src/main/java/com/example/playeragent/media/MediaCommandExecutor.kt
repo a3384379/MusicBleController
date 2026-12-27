@@ -9,17 +9,24 @@ import android.content.ComponentName
 import android.media.session.PlaybackState
 import org.json.JSONObject
 
+interface PlaybackControls {
+    fun execute(cmd: String, seq: String? = null)
+    fun seekTo(positionMs: Long, seq: String? = null)
+    fun setVolume(requestedVolume: Int): JSONObject
+    fun createVolumeState(): JSONObject
+}
+
 class MediaCommandExecutor(
     context: Context,
     private val logger: (String) -> Unit,
     private val sendLine: (String) -> Unit = {}
-) {
+) : PlaybackControls {
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val appContext = context.applicationContext
     private val mediaSessionManager = appContext.getSystemService(MediaSessionManager::class.java)
 
-    fun execute(cmd: String, seq: String? = null) {
+    override fun execute(cmd: String, seq: String?) {
         logger("Execute command: $cmd")
 
         when (cmd) {
@@ -98,7 +105,7 @@ class MediaCommandExecutor(
         )
     }
 
-    fun setVolume(requestedVolume: Int): JSONObject {
+    override fun setVolume(requestedVolume: Int): JSONObject {
         val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
         val clampedVolume = requestedVolume.coerceIn(0, maxVolume)
 
@@ -111,7 +118,7 @@ class MediaCommandExecutor(
         return createVolumeState()
     }
 
-    fun seekTo(positionMs: Long, seq: String? = null) {
+    override fun seekTo(positionMs: Long, seq: String?) {
         val start = SystemClock.elapsedRealtime()
         logger("[CTRL-Sony] seek begin seq=${seq.orUnknown()} positionMs=$positionMs")
         logger("[Seek]\nreceived position=$positionMs")
@@ -178,7 +185,7 @@ class MediaCommandExecutor(
         logger("[VolumeControl] sent volumeState")
     }
 
-    fun createVolumeState(): JSONObject {
+    override fun createVolumeState(): JSONObject {
         return JSONObject()
             .put("type", "volumeState")
             .put("current", audioManager.getStreamVolume(AudioManager.STREAM_MUSIC))

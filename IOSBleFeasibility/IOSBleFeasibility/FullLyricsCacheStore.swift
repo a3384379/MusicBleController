@@ -1,20 +1,20 @@
 import CryptoKit
 import Foundation
 
-struct FullLyricsCacheEntry: Codable, Equatable {
+struct FullLyricsCacheEntry: Codable, Equatable, Sendable {
     static let version = 3
     static let validationMetadataVersion = 2
     static let legacyVersion = 1
     static let maximumAge: TimeInterval = 30 * 24 * 60 * 60
 
-    struct Word: Codable, Equatable {
+    struct Word: Codable, Equatable, Sendable {
         let id: Int
         let startMs: Int64
         let durationMs: Int64
         let text: String
     }
 
-    struct Line: Codable, Equatable {
+    struct Line: Codable, Equatable, Sendable {
         let index: Int
         let timeMs: Int64
         let durationMs: Int64
@@ -41,6 +41,15 @@ struct FullLyricsCacheEntry: Codable, Equatable {
     let expectedLineCount: Int?
     let expectedTranslationLineCount: Int?
     let expectedRomanizationLineCount: Int?
+    // Older v3 entries could inherit optional text from a provisional window.
+    // Only trust a projected (word-timing subset) entry for skipping secondary
+    // requests after all positive modes were received for this descriptor.
+    let confirmedSecondaryFingerprint: String?
+
+    var canReuseValidatedSecondary: Bool {
+        guard let fingerprint else { return false }
+        return localContentFingerprint == fingerprint || confirmedSecondaryFingerprint == fingerprint
+    }
 
     init(
         version: Int,
@@ -55,7 +64,8 @@ struct FullLyricsCacheEntry: Codable, Equatable {
         schemaVersion: Int? = nil,
         expectedLineCount: Int? = nil,
         expectedTranslationLineCount: Int? = nil,
-        expectedRomanizationLineCount: Int? = nil
+        expectedRomanizationLineCount: Int? = nil,
+        confirmedSecondaryFingerprint: String? = nil
     ) {
         self.version = version
         self.trackId = trackId
@@ -70,6 +80,7 @@ struct FullLyricsCacheEntry: Codable, Equatable {
         self.expectedLineCount = expectedLineCount
         self.expectedTranslationLineCount = expectedTranslationLineCount
         self.expectedRomanizationLineCount = expectedRomanizationLineCount
+        self.confirmedSecondaryFingerprint = confirmedSecondaryFingerprint
     }
 
     var isValid: Bool {
@@ -174,6 +185,8 @@ struct FullLyricsCacheValidationDescriptor: Codable, Equatable, Sendable {
               fingerprint.count == 24,
               fingerprint.allSatisfy({ $0.isHexDigit }),
               schemaVersion > 0,
+              object["translationLineCount"] != nil || object["tc"] != nil,
+              object["romanizationLineCount"] != nil || object["rc"] != nil,
               lineCount > 0,
               translationLineCount >= 0,
               romanizationLineCount >= 0,
@@ -203,11 +216,12 @@ struct FullLyricsCacheValidationDescriptor: Codable, Equatable, Sendable {
     }
 
     func matchesCachedLines(_ lines: [FullLyricsCacheEntry.Line]) -> Bool {
-        guard lines.count == lineCount else { return false }
-        let cachedTranslationCount = lines.filter {
+        guard lines.count == lineCount,
+              lines.enumerated().allSatisfy({ $0.offset == $0.element.index }) else { return false }
+        let cachedTranslationCount = lines.lazy.filter {
             Self.hasUsableSecondaryText($0.translation)
         }.count
-        let cachedRomanizationCount = lines.filter {
+        let cachedRomanizationCount = lines.lazy.filter {
             Self.hasUsableSecondaryText($0.romanization)
         }.count
         return cachedTranslationCount == translationLineCount &&
@@ -272,41 +286,64 @@ struct FullLyricsCacheValidationDescriptor: Codable, Equatable, Sendable {
     }
 
     private static func intValue(_ value: Any?) -> Int {
-        if let value = value as? Int { return value }
-        if let value = value as? Int64 { return Int(value) }
-        if let value = value as? NSNumber { return value.intValue }
-        if let value = value as? String { return Int(value) ?? 0 }
-        return 0
+        // Invalid or absent counts must never be interpreted as a verified zero.
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return -1 }
+            return number as? Int ?? -1
+        }
+        if let value = value as? String, let parsed = Int(value) { return parsed }
+        return -1
     }
 
     private static func int64Value(_ value: Any?) -> Int64 {
-        if let value = value as? Int64 { return value }
-        if let value = value as? Int { return Int64(value) }
-        if let value = value as? NSNumber { return value.int64Value }
-        if let value = value as? String { return Int64(value) ?? 0 }
-        return 0
+        Int64(intValue(value))
     }
 }
 
 final class FullLyricsCacheStore {
     static let shared = FullLyricsCacheStore()
 
-    private final class EntryBox {
+    // A descriptor belongs to one immutable entry. Disk entries are checked
+    // once before installation, including local checksum and line counts.
+    final class Record: Sendable {
         let entry: FullLyricsCacheEntry
+        let descriptor: FullLyricsCacheValidationDescriptor?
 
-        init(_ entry: FullLyricsCacheEntry) {
+        init(checking entry: FullLyricsCacheEntry) {
             self.entry = entry
+            descriptor = entry.validationDescriptor
+        }
+
+        init(trackId: String, title: String, artist: String, album: String,
+             lines: [FullLyricsCacheEntry.Line], savedAt: Date,
+             candidate: FullLyricsCacheValidationDescriptor?) {
+            let verified = candidate.flatMap { $0.matchesCachedLines(lines) ? $0 : nil }
+            descriptor = verified
+            entry = FullLyricsCacheEntry(
+                version: FullLyricsCacheEntry.version, trackId: trackId, title: title, artist: artist,
+                album: album, lines: lines, savedAt: savedAt,
+                fingerprint: verified?.fingerprint,
+                localContentFingerprint: verified.map { _ in
+                    FullLyricsCacheEntry.localContentFingerprint(title: title, artist: artist, lines: lines)
+                },
+                schemaVersion: verified?.schemaVersion,
+                expectedLineCount: verified?.lineCount,
+                expectedTranslationLineCount: verified?.translationLineCount,
+                expectedRomanizationLineCount: verified?.romanizationLineCount,
+                confirmedSecondaryFingerprint: verified?.fingerprint
+            )
         }
     }
 
-    private let ioQueue = DispatchQueue(
-        label: "com.musicblecontroller.full-lyrics-cache",
-        qos: .utility
-    )
+    // Prepare snapshots and own all in-memory ordering separately from disk.
+    // A slow atomic write or directory prune must not block a memory hit.
+    private let preparation = DispatchQueue(label: "com.musicblecontroller.lyrics.prepare", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.musicblecontroller.full-lyrics-cache", qos: .utility)
+    private var pendingReads: [String: Set<UUID>] = [:]
     private let directoryURL: URL
     private let maximumEntryCount: Int
     private let maximumDiskBytes: Int64
-    private let memoryCache = NSCache<NSString, EntryBox>()
+    private let memoryCache = NSCache<NSString, Record>()
 
     init(
         directoryURL: URL? = nil,
@@ -337,79 +374,104 @@ final class FullLyricsCacheStore {
         now: Date = Date(),
         completion: @escaping (FullLyricsCacheEntry?) -> Void
     ) {
+        loadRecord(trackId: trackId, title: title, artist: artist, now: now) { completion($0?.entry) }
+    }
+
+    func loadRecord(trackId: String, title: String, artist: String, now: Date = Date(),
+                    completion: @escaping (Record?) -> Void) {
         guard !trackId.isEmpty else {
             DispatchQueue.main.async { completion(nil) }
             return
         }
-        let key = trackId as NSString
-        if let cached = memoryCache.object(forKey: key)?.entry,
-           isUsable(cached, title: title, artist: artist, now: now) {
-            DispatchQueue.main.async { completion(cached) }
-            return
-        }
-
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            let fileURL = self.fileURL(for: trackId)
-            let entry = Self.readEntry(
-                fileURL: fileURL,
-                expectedTrackId: trackId,
-                now: now
-            )
-            let usable = entry.flatMap {
-                self.isUsable($0, title: title, artist: artist, now: now) ? $0 : nil
+        preparation.async { [self] in
+            if let cached = currentRecord(trackId, title, artist, now) {
+                DispatchQueue.main.async { completion(cached) }
+                return
             }
-            if let usable {
-                self.memoryCache.setObject(
-                    EntryBox(usable),
-                    forKey: key,
-                    cost: Self.estimatedCost(usable)
-                )
-                try? FileManager.default.setAttributes(
-                    [.modificationDate: now],
-                    ofItemAtPath: fileURL.path
-                )
-            } else {
-                try? FileManager.default.removeItem(at: fileURL)
-            }
-            DispatchQueue.main.async {
-                completion(usable)
+            let token = UUID()
+            pendingReads[trackId, default: []].insert(token)
+            ioQueue.async { [self] in
+                let file = fileURL(for: trackId)
+                let entry = Self.readEntry(fileURL: file, expectedTrackId: trackId, now: now)
+                let loaded = entry.flatMap {
+                    isUsable($0, title: title, artist: artist, now: now) ? Record(checking: $0) : nil
+                }
+                if loaded != nil {
+                    try? FileManager.default.setAttributes([.modificationDate: now], ofItemAtPath: file.path)
+                } else {
+                    try? FileManager.default.removeItem(at: file)
+                }
+                preparation.async { [self] in
+                    // An overlapping save/removal invalidates only this track.
+                    // Do not re-install an older disk read or return it to the UI.
+                    let accepted = pendingReads[trackId]?.remove(token) != nil
+                    if pendingReads[trackId]?.isEmpty == true { pendingReads.removeValue(forKey: trackId) }
+                    if accepted, let loaded { cache(loaded) }
+                    let result = accepted ? loaded : currentRecord(trackId, title, artist, now)
+                    DispatchQueue.main.async { completion(result) }
+                }
             }
         }
     }
 
+    private func currentRecord(_ trackId: String, _ title: String, _ artist: String, _ now: Date) -> Record? {
+        guard let record = memoryCache.object(forKey: trackId as NSString),
+              isUsable(record.entry, title: title, artist: artist, now: now) else { return nil }
+        return record
+    }
+
+    private func cache(_ record: Record) {
+        memoryCache.setObject(record, forKey: record.entry.trackId as NSString,
+                              cost: Self.estimatedCost(record.entry))
+    }
+
     func save(_ entry: FullLyricsCacheEntry) {
-        guard entry.isValid else { return }
-        memoryCache.setObject(
-            EntryBox(entry),
-            forKey: entry.trackId as NSString,
-            cost: Self.estimatedCost(entry)
-        )
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            do {
-                try FileManager.default.createDirectory(
-                    at: self.directoryURL,
-                    withIntermediateDirectories: true
-                )
-                let data = try JSONEncoder().encode(entry)
-                try data.write(to: self.fileURL(for: entry.trackId), options: .atomic)
-                self.prune(now: Date())
-            } catch {
-                // A cache failure must never block live lyrics. A later stable
-                // full-lyrics result will try again.
+        save(preparing: { Record(checking: entry) })
+    }
+
+    func save(preparing makeRecord: @escaping () -> Record, completion: @escaping (Record) -> Void = { _ in }) {
+        preparation.async { [self] in
+            let record = makeRecord()
+            let entry = record.entry
+            guard entry.isValid else { return }
+            pendingReads.removeValue(forKey: entry.trackId)
+            cache(record)
+            DispatchQueue.main.async { completion(record) }
+            ioQueue.async { [self] in
+                do {
+                    try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+                    let data = try JSONEncoder().encode(entry)
+                    try data.write(to: fileURL(for: entry.trackId), options: .atomic)
+                    prune(now: Date())
+                } catch {
+                    // The memory snapshot remains usable if disk persistence fails.
+                }
             }
         }
     }
 
     func remove(trackId: String) {
         guard !trackId.isEmpty else { return }
-        memoryCache.removeObject(forKey: trackId as NSString)
-        ioQueue.async { [weak self] in
-            guard let self else { return }
-            try? FileManager.default.removeItem(at: self.fileURL(for: trackId))
+        preparation.async { [self] in
+            pendingReads.removeValue(forKey: trackId)
+            memoryCache.removeObject(forKey: trackId as NSString)
+            ioQueue.async { [self] in
+                try? FileManager.default.removeItem(at: fileURL(for: trackId))
+            }
         }
     }
+
+    #if DEBUG
+    func afterPreparationForTesting() async {
+        await withCheckedContinuation { continuation in
+            preparation.async { DispatchQueue.main.async { continuation.resume() } }
+        }
+    }
+
+    func onDiskQueueForTesting(_ block: @escaping @Sendable () -> Void) {
+        ioQueue.async(execute: block)
+    }
+    #endif
 
     static func readEntry(
         fileURL: URL,

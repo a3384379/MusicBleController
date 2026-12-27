@@ -214,6 +214,38 @@ class PredictionSourceResolver(
     private val nowElapsedMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val ttlMs: Long = DEFAULT_CANDIDATE_TTL_MS
 ) {
+    /** Locate by cheap ID first. Without one, require a unique exact identity across the whole list. */
+    fun <T> neighbors(
+        items: List<T>, activeId: Long, current: PredictiveMediaTrack,
+        id: (T) -> Long, convert: (T) -> PredictionQueueItem
+    ): PredictionQueueSnapshot? {
+        // An active ID repeated in the queue is ambiguous even if one title matches.
+        var active = -1
+        if (activeId >= 0) {
+            for ((index, item) in items.withIndex()) {
+                if (id(item) != activeId) continue
+                if (active >= 0) return null
+                active = index
+            }
+        }
+        var center = -1
+        var match: PredictionQueueItem? = null
+        val indexes = if (active >= 0) active..active else items.indices
+        for (index in indexes) {
+            val item = convert(items[index])
+            if (!PredictionIdentity.exactMatch(item.track, current)) continue
+            if (match != null) return null
+            center = index
+            match = item
+        }
+        if (match == null) return null
+        val window = ArrayList<PredictionQueueItem>(3)
+        for (index in maxOf(0, center - 1)..minOf(items.lastIndex, center + 1)) {
+            window.add(if (index == center) match else convert(items[index]))
+        }
+        return PredictionQueueSnapshot(activeId, window)
+    }
+
     fun resolve(
         snapshot: PredictionQueueSnapshot,
         current: PredictiveMediaTrack,
@@ -221,21 +253,25 @@ class PredictionSourceResolver(
         source: PredictionSource
     ): PredictionCandidate? {
         if (snapshot.items.isEmpty()) return null
-        val activeIndex = snapshot.items.indexOfFirst {
-            snapshot.activeQueueItemId >= 0L && it.queueItemId == snapshot.activeQueueItemId
+        var activeIndex = -1
+        if (snapshot.activeQueueItemId >= 0L) {
+            for ((index, item) in snapshot.items.withIndex()) {
+                if (item.queueItemId != snapshot.activeQueueItemId) continue
+                if (activeIndex >= 0) return null
+                activeIndex = index
+            }
         }
         if (activeIndex >= 0 &&
             !PredictionIdentity.exactMatch(snapshot.items[activeIndex].track, current)
         ) {
             return null
         }
-        val exactIndexes = snapshot.items.indices.filter { index ->
-            PredictionIdentity.exactMatch(snapshot.items[index].track, current)
-        }
-        val currentIndex = when {
-            activeIndex >= 0 -> activeIndex
-            exactIndexes.size == 1 -> exactIndexes.single()
-            else -> return null
+        val currentIndex = if (activeIndex >= 0) {
+            activeIndex
+        } else {
+            snapshot.items.indices.singleOrNull { index ->
+                PredictionIdentity.exactMatch(snapshot.items[index].track, current)
+            } ?: return null
         }
         val targetIndex = currentIndex + if (direction == PredictionDirection.NEXT) 1 else -1
         val target = snapshot.items.getOrNull(targetIndex) ?: return null

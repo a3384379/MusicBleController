@@ -133,21 +133,12 @@ object ControllerProtocolCodec {
     fun missingArray(indexes: Collection<Int>): JSONArray =
         JSONArray().also { array -> indexes.forEach(array::put) }
 
+    private val secondaryPlaceholders = setOf("--", "---", "null", "nil", "none", "暂无", "暂无翻译", "暂无罗马音")
+
     fun sanitizeSecondary(value: String?): String? {
         val text = value?.trim().orEmpty()
         if (text.isEmpty() || text.all { it == '/' }) return null
-        return text.takeUnless {
-            it.lowercase() in setOf(
-                "--",
-                "---",
-                "null",
-                "nil",
-                "none",
-                "暂无",
-                "暂无翻译",
-                "暂无罗马音"
-            )
-        }
+        return text.takeUnless { it.lowercase() in secondaryPlaceholders }
     }
 }
 
@@ -196,6 +187,9 @@ data class ServerCapabilities(
 
 object CapabilityPolicy {
     const val ACK_TIMEOUT_MS = 300L
+
+    fun remainingTimeoutMs(elapsedMs: Long): Long =
+        ACK_TIMEOUT_MS - elapsedMs.coerceIn(0L, ACK_TIMEOUT_MS)
 
     fun fallbackIfUnacknowledged(value: ServerCapabilities): ServerCapabilities =
         if (value.negotiated) value else ServerCapabilities()

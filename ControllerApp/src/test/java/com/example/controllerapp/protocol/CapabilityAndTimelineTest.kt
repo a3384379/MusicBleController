@@ -1,6 +1,11 @@
 package com.example.controllerapp.protocol
 
+import com.example.controllerapp.readerUpdates
+import com.example.controllerapp.model.LyricsState
 import com.example.controllerapp.model.LyricLine
+import kotlinx.coroutines.flow.asFlow
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
 import com.example.controllerapp.model.LyricWord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +15,60 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class CapabilityAndTimelineTest {
+    @Test fun readingFlowKeepsLineChangesButSkipsWordOnlyDiagnostics() = runBlocking {
+        val doc = listOf(LyricLine(0, 0, 1_000, "first"))
+        val frames = List(40) { word ->
+            LyricsState(trackId = "song", generation = 7L, fullLines = doc,
+                currentLineIndex = word / 20, currentWordIndex = word % 20,
+                currentWordSequence = word.toLong(), currentWordPositionMs = 50L * word)
+        }
+        val changed = frames.last().copy(receivedChunks = 10)
+        val next = changed.copy(generation = 8L)
+        val result = (frames + changed + next).asFlow().readerUpdates().toList()
+        assertEquals(listOf(0, 1, 1, 1), result.map { it.currentLineIndex })
+        assertEquals(10, result[2].receivedChunks)
+        assertEquals(8L, result.last().generation)
+        assertTrue(result.all { it.fullLines === doc && it.currentWordSequence == -1L })
+        assertEquals(39L, frames.last().currentWordSequence)
+    }
+
+    @Test fun indexedTimelineMatchesScanWithScrambledTimeSparseIdsAndSeeks() {
+        val random = kotlin.random.Random(23)
+        val original = (20..319).map { LyricLine(it, it / 2 * 400L, 350, "line $it") }
+        val sparse = original.filter { it.index % 3 != 0 }
+        for (lines in listOf(emptyList(),original,original.take(5),sparse,sparse.shuffled(random),
+            original + original.take(12),original.map { it.copy(index = it.index % 24) })) {
+            val index = LyricTimeline.LineIndex(lines)
+            repeat(1500) {
+                val now = random.nextLong(-5_000,90_000)
+                val server = random.nextInt(-1,345)
+                assertEquals(LyricTimeline.currentLinePosition(lines,now,server),index.position(now,server))
+            }
+        }
+    }
+
+    @Test fun secondaryProgressDoesNotRecomposeForEveryPartOrDuplicate() {
+        val phase = com.example.controllerapp.model.SecondaryPhase.RECEIVING
+        var status = com.example.controllerapp.model.SecondaryProgress(phase, total = 120)
+        val emitted = mutableListOf<Int>()
+        for (count in 1..120) {
+            val next = status.advance(count)
+            if (status !== next) emitted.add(next.completed)
+            status = next
+            assertSame(status, status.advance(count))
+            assertSame(status, status.advance(count-1))
+        }
+        assertEquals((12..120 step 12).toList(), emitted)
+        assertSame(status, status.advance(121))
+    }
+
+    @Test
+    fun timeoutIsRelativeToSendEvenWhenReducerWasBusy() {
+        assertEquals(1L, CapabilityPolicy.remainingTimeoutMs(299))
+        assertEquals(0L, CapabilityPolicy.remainingTimeoutMs(300))
+        assertEquals(0L, CapabilityPolicy.remainingTimeoutMs(301))
+    }
+
     @Test
     fun `capability timeout preserves acknowledged V2 and otherwise falls back`() {
         val v2 = ServerCapabilities(

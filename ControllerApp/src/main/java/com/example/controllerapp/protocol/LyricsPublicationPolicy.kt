@@ -12,6 +12,17 @@ import com.example.controllerapp.model.LyricsState
  * an already completed full-lyrics response.
  */
 object LyricsPublicationPolicy {
+    // Transfer snapshots are immutable after publication. Legacy slots already
+    // produce document order. Sort only if a decoded payload actually needs it.
+    internal fun inDocumentOrder(lines: List<LyricLine>): List<LyricLine> {
+        var previous = Int.MIN_VALUE
+        for (line in lines) {
+            if (line.index < previous) return lines.sortedBy(LyricLine::index)
+            previous = line.index
+        }
+        return lines
+    }
+
     fun publishWindow(
         state: LyricsState,
         trackId: String,
@@ -19,7 +30,7 @@ object LyricsPublicationPolicy {
         lines: List<LyricLine>,
         currentLineIndex: Int
     ): LyricsState {
-        val sorted = lines.sortedBy(LyricLine::index)
+        val sorted = inDocumentOrder(lines)
         return state.copy(
             trackId = trackId,
             generation = generation,
@@ -46,7 +57,7 @@ object LyricsPublicationPolicy {
         return state.copy(
             trackId = trackId,
             generation = generation,
-            partialFullLines = lines.sortedBy(LyricLine::index),
+            partialFullLines = inDocumentOrder(lines),
             loadingStage = LyricLoadingStage.FULL_LYRICS
         )
     }
@@ -59,7 +70,7 @@ object LyricsPublicationPolicy {
         currentLineIndex: Int,
         format: String
     ): LyricsState {
-        val sorted = lines.sortedBy(LyricLine::index)
+        val sorted = inDocumentOrder(lines)
         return state.copy(
             trackId = trackId,
             generation = generation,

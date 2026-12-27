@@ -25,36 +25,41 @@ internal data class SpectrumFrame(
 internal class NaturalSpectrumEngine(
     private val barCount: Int = DEFAULT_BAR_COUNT
 ) {
-    private var levels = FloatArray(barCount) { IDLE_BASELINE }
+    private val levels = FloatArray(barCount) { IDLE_BASELINE }
+    private val raw = FloatArray(barCount)
+    private val bands = Array(barCount) { bandProfile(it.toDouble() / max(barCount - 1, 1)) }
+    private val groups = DoubleArray(barCount) { floor(it.toDouble() / max(barCount - 1, 1) * 9.0) }
+    private val neighborWeights = FloatArray(barCount) { i ->
+        val x = i.toFloat() / max(barCount - 1, 1)
+        if (abs(x - 0.28f) < 0.035f || abs(x - 0.76f) < 0.035f) 0.06f else 0.13f
+    }
     private var stableSeed = 0L
+    private var seedPhase = 0.0
+    private val phases = DoubleArray(barCount) { unitNoise(it) * Math.PI * 2.0 }
     private var lastTrackSeed = ""
-    private var lastPositionMs: Long? = null
+    private var lastPositionMs = Long.MIN_VALUE
     private var lastWordSignature = ""
     private var wordPulse = 0f
 
     fun levels(frame: SpectrumFrame): FloatArray {
         updateTrack(frame.trackSeed)
-        val deltaSeconds = lastPositionMs
-            ?.let { abs(frame.positionMs - it).coerceIn(16L, 200L) / 1_000f }
-            ?: 0.05f
+        val deltaSeconds = if (lastPositionMs == Long.MIN_VALUE) 0.05f else
+            abs(frame.positionMs - lastPositionMs).coerceIn(16L, 200L) / 1_000f
         lastPositionMs = frame.positionMs
         updateWordPulse(frame.wordSignature, frame.playing, deltaSeconds)
-
-        val raw = rawTargets(frame)
-        val smoothed = smoothBands(raw)
-        if (!frame.playing) {
-            levels = smoothed
-            return levels.copyOf()
-        }
+        updateTargets(frame)
+        val attack = 1f - (1f - ATTACK).pow(deltaSeconds * 60f)
+        val release = 1f - (1f - RELEASE).pow(deltaSeconds * 60f)
         for (index in levels.indices) {
-            val coefficient = when {
-                smoothed[index] > levels[index] -> ATTACK
-                frame.playing -> RELEASE
-                else -> PAUSE_RELEASE
+            val target = smoothed(index)
+            if (frame.playing) {
+                val adjusted = if (target > levels[index]) attack else release
+                levels[index] += (target - levels[index]) * adjusted
+            } else {
+                levels[index] = target
             }
-            val adjusted = 1f - (1f - coefficient).pow(deltaSeconds * 60f)
-            levels[index] += (smoothed[index] - levels[index]) * adjusted
         }
+        // A frame may still be held by Compose when the next tick arrives.
         return levels.copyOf()
     }
 
@@ -62,8 +67,12 @@ internal class NaturalSpectrumEngine(
         if (trackSeed == lastTrackSeed) return
         lastTrackSeed = trackSeed
         stableSeed = stableHash(trackSeed)
+        seedPhase = unitNoise((stableSeed and 0x7fff).toInt()) * Math.PI * 2.0
+        for (i in phases.indices) {
+            phases[i] = unitNoise(i + (stableSeed and 0x3ff).toInt()) * Math.PI * 2.0
+        }
         levels.fill(IDLE_BASELINE)
-        lastPositionMs = null
+        lastPositionMs = Long.MIN_VALUE
         lastWordSignature = ""
         wordPulse = 0f
     }
@@ -78,18 +87,16 @@ internal class NaturalSpectrumEngine(
         wordPulse = max(0f, wordPulse - deltaSeconds / WORD_PULSE_SECONDS)
     }
 
-    private fun rawTargets(frame: SpectrumFrame): FloatArray {
+    private fun updateTargets(frame: SpectrumFrame) {
         val seconds = frame.positionMs.coerceAtLeast(0L) / 1_000.0
-        val seedPhase = unitNoise((stableSeed and 0x7fff).toInt()) * Math.PI * 2.0
         val phase = seconds + seedPhase
         val global = if (frame.playing) 0.32 + 0.05 * sin(seconds * 1.17) else 0.08
         val motion = if (frame.playing) 1.0 else 0.12
-        return FloatArray(barCount) { index ->
-            val x = index.toDouble() / max(barCount - 1, 1).toDouble()
-            val band = bandProfile(x)
-            val noise = unitNoise(index + (stableSeed and 0x3ff).toInt())
-            val localPhase = noise * Math.PI * 2.0
-            val group = floor(x * 9.0)
+        val progress = frame.lyricProgress.coerceIn(0f, 1f) * Math.PI * 2.0
+        for (index in raw.indices) {
+            val band = bands[index]
+            val localPhase = phases[index]
+            val group = groups[index]
             val low = sin(phase * band.lowRate + localPhase * 0.62 + group * 0.38)
             val mid = sin(
                 phase * band.midRate + localPhase * 1.17 +
@@ -99,7 +106,7 @@ internal class NaturalSpectrumEngine(
             val beat = ((sin(phase * band.beatRate + localPhase * 0.70) + 1.0) / 2.0)
                 .pow(band.beatShape)
             val lyricAccent = if (frame.playing) {
-                sin(frame.lyricProgress.coerceIn(0f, 1f) * Math.PI * 2.0 + localPhase * 0.25) * 0.025
+                sin(progress + localPhase * 0.25) * 0.025
             } else {
                 0.0
             }
@@ -111,20 +118,16 @@ internal class NaturalSpectrumEngine(
                 motion * beat * band.beatAmount +
                 wordPulse * band.wordAmount +
                 lyricAccent
-            energy.coerceIn(0.04, 1.0).toFloat()
+            raw[index] = energy.coerceIn(0.04, 1.0).toFloat()
         }
     }
 
-    private fun smoothBands(raw: FloatArray): FloatArray {
-        if (raw.size < 3) return raw
-        return FloatArray(raw.size) { index ->
-            val x = index.toFloat() / max(raw.lastIndex, 1).toFloat()
-            val boundary = abs(x - 0.28f) < 0.035f || abs(x - 0.76f) < 0.035f
-            val neighborWeight = if (boundary) 0.06f else 0.13f
-            raw[index] * (1f - neighborWeight * 2f) +
-                raw[max(0, index - 1)] * neighborWeight +
-                raw[min(raw.lastIndex, index + 1)] * neighborWeight
-        }
+    private fun smoothed(index: Int): Float {
+        if (raw.size < 3) return raw[index]
+        val weight = neighborWeights[index]
+        return raw[index] * (1f - weight * 2f) +
+            raw[max(0, index - 1)] * weight +
+            raw[min(raw.lastIndex, index + 1)] * weight
     }
 
     private fun bandProfile(x: Double): BandProfile = when {
@@ -205,7 +208,6 @@ internal class NaturalSpectrumEngine(
         const val IDLE_BASELINE = 0.09f
         const val ATTACK = 0.38f
         const val RELEASE = 0.13f
-        const val PAUSE_RELEASE = 0.08f
         const val WORD_PULSE_SECONDS = 0.20f
     }
 }

@@ -20,6 +20,38 @@ def event(side, stage, mono, **kwargs):
 
 
 class RealtimeLatencyReportTests(unittest.TestCase):
+    def test_gatt_timing_keeps_monitor_wait_separate_from_callback_rtt(self):
+        events = [
+            REPORT.parse_trace_line("[RealtimeTrace] side=sony stage=commandWriteResponse monoMs=2 "
+                                    "monitorWaitUs=231 gattCallUs=82 result=success"),
+            REPORT.parse_trace_line("[RealtimeTrace] side=sony stage=notifyCallback monoMs=8 "
+                                    "processingMs=6 gattCallUs=125 result=success"),
+            event("sony", "notifyTimeout", 9, gatt_call_us=101, result="timeout"),
+            event("sony", "notifyRejected", 10, gatt_call_us=0, result="failure"),
+            event("sony", "notifyCallback", 11, processing_ms=88),
+            event("sony", "commandWriteResponse", 12, monitor_wait_us=-2),
+            event("ios", "notifyCallback", 14, gatt_call_us=9000),
+        ]
+        self.assertEqual(events[0].as_dict()["monitorWaitUs"], 231)
+        self.assertEqual(events[1].as_dict()["gattCallUs"], 125)
+        report = REPORT.analyze(events)
+        details = report["gattDiagnosticsUs"]
+        self.assertEqual(details["writeMonitorWait"]["p95"], 231)
+        self.assertEqual(details["writeMonitorWait"]["missing"], 1)
+        self.assertEqual(details["writeResponseCall"]["p95"], 82)
+        self.assertEqual(details["notifySubmission"]["count"], 3)
+        self.assertEqual(details["notifySubmission"]["missing"], 1)
+        self.assertEqual(details["notifySubmission"]["max"], 125)
+        self.assertEqual(details["notifySubmission"]["min"], 0)
+        self.assertEqual(details["notifySubmission"]["p50"], 101)
+        self.assertIn("writeMonitorWait", REPORT.render_summary(report))
+
+    def test_legacy_callback_does_not_synthesize_gatt_cost(self):
+        report = REPORT.analyze([event("sony", "notifyCallback", 1, processing_ms=5)])
+        self.assertIsNone(report["gattDiagnosticsUs"]["notifySubmission"]["p95"])
+        self.assertEqual(report["gattDiagnosticsUs"]["notifySubmission"]["missing"], 1)
+        self.assertEqual(report["gattDiagnosticsUs"]["writeResponseCall"]["count"], 0)
+
     def phase4_complete_events(self):
         common = {"handoff_id": "command-9", "track_id": "track-a", "generation": 4}
         return [

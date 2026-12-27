@@ -71,6 +71,17 @@ class PlaybackStatsRoomTest {
     }
 
     @Test
+    fun recentPagesUseExclusiveCursorAcrossGapsAndIncludeLargestId() {
+        seed(listOf(track("a")), listOf(1L, 4L, 8L, Long.MAX_VALUE).map { session(it, "a") })
+        val dao = database.playSessionDao()
+        val latest = dao.getLatestSessions(2)
+        assertEquals(listOf(Long.MAX_VALUE, 8L), latest.map { it.sessionId })
+        val older = dao.getRecentSessions(latest.last().sessionId, 2)
+        assertEquals(listOf(4L, 1L), older.map { it.sessionId })
+        assertTrue(dao.getRecentSessions(older.last().sessionId, 2).isEmpty())
+    }
+
+    @Test
     fun emptyHistoryHasFiniteZeroRatesAndEmptyLists() {
         val result = measuredSummary(StatsRange.TODAY)
         assertEquals(0L, result.totalListenMs)

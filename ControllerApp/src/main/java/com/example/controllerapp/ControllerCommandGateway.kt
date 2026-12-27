@@ -30,7 +30,7 @@ class ControllerCommandGateway internal constructor(
     fun retryArtwork() = repository.forceRefreshArtwork()
     fun clearArtworkCache() = repository.clearArtworkCache()
 
-    fun syncHistory() = repository.syncHistory()
+    fun syncHistory() = repository.syncHistory(previewFirst = true)
     fun loadMoreHistory() = repository.loadMoreHistory()
     fun showRecentHistory() = repository.showRecentHistory()
     fun clearLocalHistory() = repository.clearLocalHistory()

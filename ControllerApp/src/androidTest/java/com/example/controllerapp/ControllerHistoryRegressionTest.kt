@@ -92,6 +92,35 @@ class ControllerHistoryRegressionTest {
         Unit
     }
 
+    @Test fun sony185PreviewFixtureIsEphemeral() = runBlocking {
+        history.close()
+        var index = 0
+        coordinator = PlaybackHistoryCoordinator(dao, dispatcher, send = { cmd, args ->
+            commands.add(JSONObject(args.toString()).put("cmd", cmd))
+        }, newRequestId = { if (index++ == 0) "history-head-ABCD1234" else "req$index" })
+        history.sync(true)
+        awaitCommand("GET_PLAY_HISTORY_PAGE")
+        val frames = """{"type":"historyPayloadStart","requestId":"history-head-ABCD1234","responseType":"playHistoryPage","size":315,"chunks":5}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":0,"data":"eyJ0eXBlIjoicGxheUhpc3RvcnlQYWdlIiwicmVxdWVzdElkIjoiaGlzdG9yeS1oZWFkLUFCQ0QxMjM0IiwiaXRlbXMiOlt7"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":1,"data":"InNlc3Npb25JZCI6MjAwMCwidHJhY2tLZXkiOiJmaXh0dXJlIiwidGl0bGUiOiLlpI\/ml6Xwn461IFwvIOa1i+ivlSIs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":2,"data":"ImFydGlzdCI6IkEiLCJhbGJ1bSI6IkIiLCJhcnR3b3JrSWQiOm51bGwsInN0YXJ0ZWRBdCI6MTIzLCJlbmRlZEF0IjpudWxs"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":3,"data":"LCJsaXN0ZW5lZE1zIjoxMDAwLCJkdXJhdGlvbk1zIjoxOTAwMDAsImNvdW50ZWRQbGF5Ijp0cnVlfV0sImhhc01vcmUiOnRy"}
+{"type":"historyPayloadChunk","requestId":"history-head-ABCD1234","index":4,"data":"dWUsIm5leHRCZWZvcmVTZXNzaW9uSWQiOjIwMDB9"}
+{"type":"historyPayloadEnd","requestId":"history-head-ABCD1234","responseType":"playHistoryPage"}""".lines()
+        frames.forEachIndexed { n, frame ->
+            history.receive(JSONObject(frame))
+            if (n == 1) history.receive(JSONObject(frame))
+        }
+        assertEquals(0L, awaitCommand("GET_PLAY_HISTORY_SINCE").getLong("afterSessionId"))
+        val row = history.state.value.sessions.single()
+        assertEquals(2000L, row.sessionId)
+        assertEquals("夏日🎵 / 测试", row.title)
+        assertTrue(row.endedAt == null && row.artworkId == null)
+        assertTrue(dao.latestSessionId() == null)
+        history.invalidate("disconnect")
+        assertTrue(history.state.value.sessions.isEmpty())
+    }
+
     @Test
     fun multipartHistoryCompletesAcrossTrackChange() = runBlocking {
         val repo = useRepository()
@@ -887,6 +916,7 @@ class ControllerHistoryRegressionTest {
                 commands += JSONObject(String(bytes, Charsets.UTF_8))
                 true
             }
+            repo.onTransportReady("Sony", "00:11:22:33:44:55", 517)
         }
     }
 

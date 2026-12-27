@@ -15,8 +15,6 @@ private let LIVE_ACTIVITY_PLAY_PAUSE_DEBOUNCE_MS: Int64 = 600
 private let LIVE_ACTIVITY_TRACK_SKIP_DEBOUNCE_MS: Int64 = 800
 private let LIVE_ACTIVITY_COMMAND_TTL_MS: Int64 = 1_500
 private let LIVE_ACTIVITY_WRITE_STALL_MS: Int64 = 2_000
-private let VOLUME_SEND_THROTTLE_MS: Int64 = 120
-private let VOLUME_PENDING_TTL_MS: Int64 = 1_000
 private let AUTO_RECONNECT_LAST_PERIPHERAL_KEY = "lastSonyPeripheralIdentifier"
 private let CENTRAL_RESTORE_IDENTIFIER = "com.musicblecontroller.sony.central.v1"
 private let DEBUG_SMOKE_LAUNCH_ARGUMENTS_FILE = "SmokeLaunchArguments.txt"
@@ -134,10 +132,14 @@ enum ClockSyncProbeMediaPolicy {
 
 enum LyricSecondaryLoadState: Equatable {
     case idle
+    case waitingForDocument
+    case queued
     case loading
+    case retrying
+    case receiving(completed: Int, total: Int)
     case ready
     case unavailable
-    case failed(reason: String)
+    case failed(reason: String, attempt: UUID = UUID())
 }
 
 enum LyricSecondaryRetryAction: Equatable {
@@ -194,9 +196,13 @@ struct ResolvedLyric: Equatable {
     let source: String
 }
 
-private enum LyricSecondaryMode: String {
+enum LyricSecondaryMode: String, CaseIterable {
     case translation
     case romanization
+
+    func isVisible(in display: LyricDisplayMode) -> Bool {
+        self == .translation ? display.showsTranslation : display.showsRomanization
+    }
 }
 
 private enum AutoReconnectState: String {
@@ -224,19 +230,50 @@ private enum ConnectionDisplayState: String {
     case disconnected
 }
 
-private struct LyricSecondaryLineParts {
+// Main-queue confined by parseStatus. Reference storage avoids making a
+// copy of every previously received line and part on every notification.
+private final class LyricSecondaryLineParts {
     let partCount: Int
-    var parts: [Int: String]
+    var parts: [Int: String] = [:]
+    init(partCount: Int) { self.partCount = partCount }
 }
 
-private struct LyricSecondaryTransfer {
+private final class LyricSecondaryTransfer {
     let trackId: String
     let transferId: String
     let mode: LyricSecondaryMode
     let itemCount: Int
     let requestToken: UUID
     let connectionAttemptId: UUID
-    var lines: [Int: LyricSecondaryLineParts]
+    var lines: [Int: LyricSecondaryLineParts] = [:]
+    var completed: [Int: String] = [:]
+
+    init(transferId: String, itemCount: Int, request: LyricSecondaryRequest) {
+        self.transferId = transferId
+        self.itemCount = itemCount
+        trackId = request.trackId
+        mode = request.mode
+        requestToken = request.token
+        connectionAttemptId = request.connectionAttemptId
+    }
+}
+
+struct SecondaryProgressDeadline {
+    let started: Int64
+    private var idle: Int64
+    init(started: Int64) {
+        self.started = started
+        idle = started + LYRIC_SECONDARY_START_TIMEOUT_MS
+    }
+    func remaining(at now: Int64) -> Int64 {
+        max(0, min(idle, started + LYRIC_SECONDARY_TOTAL_TIMEOUT_MS) - now)
+    }
+    func valid(at now: Int64) -> Bool { remaining(at: now) > 0 }
+    mutating func progress(at now: Int64) -> Bool {
+        guard valid(at: now) else { return false }
+        idle = now + LYRIC_SECONDARY_IDLE_TIMEOUT_MS
+        return true
+    }
 }
 
 private struct LyricSecondaryRequest {
@@ -318,33 +355,40 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var isPlaying = false {
         didSet { syncPlaybackTimelineStore() }
     }
-    @Published private(set) var positionMs: Int64 = 0 {
-        didSet { syncPlaybackTimelineStore() }
+    // A BLE time anchor is one transition. Publish only the complete
+    // position through PlaybackStore and the compatibility slice. SwiftUI
+    // observes these stores directly, including the diagnostics screen.
+    private struct Playhead: Equatable {
+        var source: Int64
+        var display: Int64
+        var seek: Int64
+        var seeking: Bool
+
+        init(_ position: Int64 = 0) {
+            source = position
+            display = position
+            seek = position
+            seeking = false
+        }
     }
-    @Published private(set) var displayPositionMs: Int64 = 0 {
-        didSet { syncPlaybackTimelineStore() }
+
+    private var playhead = Playhead() {
+        didSet { if playhead != oldValue { syncPlaybackTimelineStore() } }
     }
+    var positionMs: Int64 { playhead.source }
+    var displayPositionMs: Int64 { playhead.display }
+    var seekPositionMs: Int64 { playhead.seek }
+    var isSeeking: Bool { playhead.seeking }
     @Published private(set) var durationMs: Int64 = 0 {
         didSet { syncPlaybackTimelineStore() }
     }
-    @Published private(set) var seekPositionMs: Int64 = 0 {
-        didSet { syncPlaybackTimelineStore() }
+    private var volumeInteraction = VolumeInteraction() {
+        didSet { if oldValue.view != volumeInteraction.view { syncPlaybackVolumeStore() } }
     }
-    @Published private(set) var isSeeking = false {
-        didSet { syncPlaybackTimelineStore() }
-    }
-    @Published private(set) var volumeCurrent = 0 {
-        didSet { syncPlaybackVolumeStore() }
-    }
-    @Published private(set) var volumeMax = 0 {
-        didSet { syncPlaybackVolumeStore() }
-    }
-    @Published private(set) var volumeSeekValue = 0 {
-        didSet { syncPlaybackVolumeStore() }
-    }
-    @Published private(set) var isVolumeSeeking = false {
-        didSet { syncPlaybackVolumeStore() }
-    }
+    var volumeCurrent: Int { volumeInteraction.view.current }
+    var volumeMax: Int { volumeInteraction.view.maximum }
+    var volumeSeekValue: Int { volumeInteraction.view.seekValue }
+    var isVolumeSeeking: Bool { volumeInteraction.view.isSeeking }
     @Published private(set) var albumArtImage: UIImage? {
         didSet { syncArtworkStore() }
     }
@@ -434,17 +478,15 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var connectionHealthStaleCount = 0
     @Published private(set) var connectionHealthHardReconnectCount = 0
     @Published private(set) var connectionHealthMaxNotifyGapMs: Int64 = 0
-    @Published private(set) var currentWordLineIndex = -1 {
-        didSet { syncLiveLyricsStore() }
-    }
-    @Published private(set) var currentWordIndex = -1 {
-        didSet { syncLiveLyricsStore() }
-    }
-    @Published private(set) var currentWordPushCount: Int64 = 0
-    @Published private(set) var currentWordDropCount: Int64 = 0
-    @Published private(set) var currentWordAverageUpdateIntervalMs: Int64 = 0
-    @Published private(set) var currentWordLastLatencyMs: Int64 = 0
-    @Published private(set) var lyricAutomaticCompensationMs: Int64 = 0
+    private(set) var currentWordLineIndex = -1
+    private(set) var currentWordIndex = -1
+    // Pulled when a diagnostic snapshot is requested. Publishing these
+    // counters on every word needlessly refreshes unrelated views.
+    private(set) var currentWordPushCount: Int64 = 0
+    private(set) var currentWordDropCount: Int64 = 0
+    private(set) var currentWordAverageUpdateIntervalMs: Int64 = 0
+    private(set) var currentWordLastLatencyMs: Int64 = 0
+    private(set) var lyricAutomaticCompensationMs: Int64 = 0
     @Published private(set) var lyricClockBestRoundTripMs: Int64 = 0
     @Published private(set) var lyricClockOffsetJitterMs: Int64 = 0
     @Published private(set) var lyricClockSampleCount = 0
@@ -469,7 +511,8 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var negotiatedV3Features: BLEProtocolV3Features = []
     @Published private(set) var serverSessionId = "-"
     private var capabilitiesServerSessionID = "-"
-    @Published private(set) var lastServerEventSequence: UInt64 = 0
+    // Sequence diagnostics do not drive the UI. Keep one source of truth.
+    var lastServerEventSequence: UInt64 { eventSequenceDiagnostics.highestSequence }
     @Published private(set) var lastCommandErrorSummary = "-"
 
     private let preferences = PreferencesStore.shared
@@ -505,14 +548,8 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     private var playbackStateRefreshWorkItem: DispatchWorkItem?
     private var commandWriteTimeoutWorkItem: DispatchWorkItem?
     private var consecutiveCommandWriteTimeouts = 0
-    private var volumeWriteInFlightSeq: UInt64?
-    private var lastVolumeSendAtMs: Int64 = 0
-    private var lastVolumeRequestedValue: Int?
-    private var latestPendingVolumeValue: Int?
-    private var latestPendingVolumeReason = ""
-    private var latestPendingVolumeIsFinal = false
-    private var latestPendingVolumeCreatedAtMs: Int64 = 0
-    private var pendingRemoteVolumeValue: Int?
+    private var volumeSettleWorkItem: DispatchWorkItem?
+    private var volumeRefreshWorkItem: DispatchWorkItem?
     private var volumeThrottleWorkItem: DispatchWorkItem?
     private var liveActivityControlInFlightSeq: UInt64?
     private var liveActivityControlWriteStartedAtMs: Int64 = 0
@@ -576,7 +613,10 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     private var requestedFullLyricsTrackIDs: Set<String> = []
     private var lastSnapshotQueuedAtMs: Int64 = 0
     private var completedFullLyricsTrackIDs: Set<String> = []
-    private var currentFullLyricsCacheEntry: FullLyricsCacheEntry?
+    private let lyricsCacheStore: FullLyricsCacheStore
+    private var lyricsCacheRevision = UUID()
+    private var currentLyricsCacheRecord: FullLyricsCacheStore.Record?
+    private var currentFullLyricsCacheEntry: FullLyricsCacheEntry? { currentLyricsCacheRecord?.entry }
     private var currentFullLyricsCacheDescriptor: FullLyricsCacheValidationDescriptor?
     private var fullLyricsCacheValidationRetryTrackIDs: Set<String> = []
     private var fullLyricsUnavailableTrackIDs: Set<String> = []
@@ -584,12 +624,33 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     private var fullLyricsOptionalRefreshTrackIDs: Set<String> = []
     private var requestedLyricSecondaryKeys: Set<String> = []
     private var completedLyricSecondaryKeys: Set<String> = []
-    private var ignoredLyricSecondaryPlaceholderKeys: Set<String> = []
+    private var demandedLyricDisplay: LyricDisplayMode = .original
     private var pendingLyricSecondaryModes: [LyricSecondaryMode] = []
+    private var scheduledSecondaryRetries: [LyricSecondaryMode: UUID] = [:]
+    private var verifiedSecondaryModes: Set<LyricSecondaryMode> = []
+    private var requestedValidationDescriptor: FullLyricsCacheValidationDescriptor?
+    private var pendingFullLyricsDescriptor: FullLyricsCacheValidationDescriptor?
+    private var fullLyricsRequestToken = UUID()
+    private var lyricsIdentityToken = UUID()
     private var lyricSecondaryTransfer: LyricSecondaryTransfer?
     private var activeLyricSecondaryRequest: LyricSecondaryRequest?
     private var lyricSecondaryRetryCounts: [String: Int] = [:]
     private var lyricSecondaryFailureCooldownUntilMs: [String: Int64] = [:]
+    private var recentSecondaryIDs: [String] = []
+    private var secondaryProgressRevision = 0
+    private var secondaryDeadline = SecondaryProgressDeadline(started: 0)
+    private var pendingSecondaryDisplay: [String: (id: String, start: Int64)] = [:]
+
+    func consumeSecondaryDisplay(trackID: String, display: LyricDisplayMode) {
+        guard trackID == currentTrackID, fullLyricsTrackId == trackID else { return }
+        for (mode, visible) in [(LyricSecondaryMode.translation, display.showsTranslation),
+                                (.romanization, display.showsRomanization)] where visible {
+            let key = lyricSecondaryKey(trackID: trackID, mode: mode)
+            if let sample = pendingSecondaryDisplay.removeValue(forKey: key) {
+                log("[Lyrics-iOS] secondary ui transfer=\(sample.id) mode=\(mode.rawValue) requestToUiMs=\(monotonicTimeMs() - sample.start)")
+            }
+        }
+    }
     private var lyricSecondaryStartTimeoutWorkItem: DispatchWorkItem?
     private var lyricSecondaryIdleTimeoutWorkItem: DispatchWorkItem?
     private var lyricSecondaryTotalTimeoutWorkItem: DispatchWorkItem?
@@ -638,6 +699,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     private var backgroundArtworkID = ""
     #if DEBUG
     var commandSenderForTesting: ((String, [String: Any]) -> Bool)?
+    var historyHeadIDForTesting: String?
     var responseTimeoutForTesting: TimeInterval?
 
     func configureResponseTests(trackID: String = "fixture-track") {
@@ -647,8 +709,42 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         appLifecycleState = "active"
     }
 
+    func markStatusForTesting(type: String, at time: Date) {
+        markStatusNotifyReceived(type: type, now: time)
+    }
+
     func receiveStatusForTesting(_ object: [String: Any]) {
         parseStatus(object, type: object["type"] as? String ?? "", recordTransportActivity: false)
+    }
+
+    func configureLyricsForTesting(generation: Int64 = 7, entry: FullLyricsCacheEntry? = nil,
+                                   negotiated: Bool = true) {
+        configureResponseTests(trackID: entry?.trackId ?? "fixture-track")
+        title = "Fixture"
+        artist = "Artist"
+        currentTrackGeneration = generation
+        negotiatedV3Features = negotiated ? [.mediaCacheValidationV1] : []
+        if let entry {
+            currentLyricsCacheRecord = FullLyricsCacheStore.Record(checking: entry)
+            fullLyrics = entry.lines.map(Self.lyricLine(from:))
+            fullLyricsTrackId = currentTrackID
+            isFullLyricsCurrent = true
+        }
+    }
+
+    var cachedLyricsForTesting: FullLyricsCacheEntry? { currentFullLyricsCacheEntry }
+    func awaitLyricsCachePreparationForTesting() async {
+        await lyricsCacheStore.afterPreparationForTesting()
+    }
+    var secondaryProgressForTesting: Int { secondaryProgressRevision }
+    private(set) var secondaryIdleSchedulesForTesting = 0
+    func requestTranslationForTesting(romanization: Bool = false) {
+        fullLyricsTrackId = currentTrackID
+        fullLyrics = [LyricLine(index: 0, timeMs: 0, durationMs: 1000, text: "fixture",
+                                translation: nil, romanization: nil, words: [])]
+        isFullLyricsCurrent = true
+        completedFullLyricsTrackIDs.insert(currentTrackID)
+        requestFullLyricsOptionalFieldsIfNeeded(displayMode: romanization ? .originalRomanization : .originalTranslation)
     }
 
     func disconnectResponseTests() {
@@ -660,6 +756,25 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     private var refreshStatsAfterHistorySync = false
     private var lastSyncedHistorySessionId: Int64 = 0
     private var isLoadingMoreHistory = false
+    private var olderHistoryCursor: Int64?
+    private var hasOlderHistory = true
+    private enum HistoryLoadPhase { case idle, loading, ready, clearing, failed }
+    private var historyPhase: HistoryLoadPhase = .idle
+    private var syncAfterHistoryLoad = false
+    private var previewAfterLoad = false
+    private var latestPreview: [PlaybackHistorySession] = []
+    private var coldCommitted: [PlaybackHistorySession]?
+
+    private func discardHistoryPreview() {
+        if let coldCommitted { playbackHistorySessions = coldCommitted }
+        coldCommitted = nil
+        latestPreview.removeAll()
+    }
+    private var historyCommitPending = false
+    private var earliestOpenSession: Int64?
+    private var historyLoadRevision = 0
+    private var historySinceCursor: Int64 = 0
+    private var pendingHistoryBatch: [PlaybackHistorySession] = []
     private var trackInfoExpectedSize = 0
     private var trackInfoExpectedChunks = 0
     private var trackInfoChunks: [Int: Data] = [:]
@@ -790,6 +905,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private enum HistoryRequestKind {
+        case head
         case since
         case page
         case stats(String)
@@ -799,6 +915,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         let responseType: String
         let expectedSize: Int
         let expectedChunks: Int
+        var receivedBytes = 0
         var chunks: [Int: Data] = [:]
     }
 
@@ -841,8 +958,10 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         playbackPowerState: PlaybackPowerState = .shared,
         progressTimerScheduler: @escaping PlaybackProgressTimerScheduler = PlaybackProgressTimer.schedule,
         progressUptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        progressNotificationCenter: NotificationCenter = .default
+        progressNotificationCenter: NotificationCenter = .default,
+        lyricsCacheStore: FullLyricsCacheStore = .shared
     ) {
+        self.lyricsCacheStore = lyricsCacheStore
         self.liveActivityPublisher = liveActivityPublisher
         self.lyricsPresentationUptime = lyricsPresentationUptime
         self.clockSynchronizer = remoteClock
@@ -955,15 +1074,19 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func syncPlaybackVolumeStore() {
-        playbackStore.updateVolume(
-            BLEVolumeViewState(
-                current: volumeCurrent,
-                maximum: volumeMax,
-                seekValue: volumeSeekValue,
-                isSeeking: isVolumeSeeking
-            )
-        )
+        playbackStore.updateVolume(volumeInteraction.view)
         syncLegacyPlaybackSlice()
+    }
+
+    private func setCurrentWord(line: Int, word: Int, text: String?) {
+        let moved = line != currentWordLineIndex || word != currentWordIndex
+        currentWordLineIndex = line
+        currentWordIndex = word
+        if let text, text != lyric {
+            lyric = text // didSet publishes the matching line, word and text together
+        } else if moved {
+            syncLiveLyricsStore()
+        }
     }
 
     private func syncLiveLyricsStore() {
@@ -2128,6 +2251,10 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         fullLyricsRequestStartRetryCounts.removeValue(forKey: trackID)
         requestedFullLyricsTrackIDs.remove(trackID)
         completedFullLyricsTrackIDs.remove(trackID)
+        fullLyricsRequestToken = UUID()
+        pendingFullLyricsDescriptor = nil
+        requestedValidationDescriptor = nil
+        resetSecondaryDocument()
         fullLyricsUnavailableTrackIDs.remove(trackID)
         fullLyricsDelayedRetryTrackIDs.remove(trackID)
         requestedLyricWindowTrackIDs.remove(trackID)
@@ -2767,34 +2894,83 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func loadCachedPlaybackHistory() {
-        PlaybackHistoryStore.shared.loadSessions { [weak self] sessions in
-            PlaybackHistoryStore.shared.loadSyncState { syncState in
-                PlaybackHistoryStore.shared.loadStats { stats in
-                    DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.playbackHistorySessions = sessions
-                        self.lastSyncedHistorySessionId = syncState.lastSyncedSessionId
-                        self.playbackStats = stats
-                        self.playbackHistoryStatus = sessions.isEmpty ? "暂无本地历史" : "已加载本地历史"
-                    }
+        if historyPhase == .ready, olderHistoryCursor != nil,
+           !isLoadingMoreHistory, !isPlaybackHistorySyncing, !historyCommitPending {
+            historyPhase = .idle
+        }
+        guard historyPhase == .idle || historyPhase == .failed else { return }
+        historyPhase = .loading
+        let revision = historyLoadRevision
+        PlaybackHistoryStore.shared.loadSnapshot { [weak self] snapshot in
+            DispatchQueue.main.async {
+                guard let self, revision == self.historyLoadRevision else { return }
+                guard let (rows, cursor) = snapshot else {
+                    self.historyPhase = .failed
+                    self.syncAfterHistoryLoad = false
+                    self.playbackHistoryStatus = "历史缓存读取失败，请重试"
+                    return
                 }
+                self.playbackHistorySessions = rows
+                self.olderHistoryCursor = nil
+                self.hasOlderHistory = true
+                guard let cursor else {
+                    self.historyPhase = .failed
+                    self.syncAfterHistoryLoad = false
+                    self.playbackHistoryStatus = "本地历史进度不可读，已暂停同步，请重试"
+                    return
+                }
+                self.lastSyncedHistorySessionId = cursor
+                self.historyPhase = .ready
+                self.playbackHistoryStatus = rows.isEmpty ? "暂无本地历史" : "已加载本地历史"
+                self.resumeHistoryIfNeeded()
+            }
+        }
+        PlaybackHistoryStore.shared.loadStats { [weak self] stats in
+            DispatchQueue.main.async {
+                guard let self, self.historyLoadRevision == revision else { return }
+                self.playbackStats = stats
             }
         }
     }
 
-    func syncPlaybackHistory() {
+    private func resumeHistoryIfNeeded() {
+        guard syncAfterHistoryLoad, !historyCommitPending, historyPhase == .ready else { return }
+        syncAfterHistoryLoad = false
+        let preview = previewAfterLoad
+        previewAfterLoad = false
+        syncPlaybackHistory(previewFirst: preview)
+    }
+
+    func syncPlaybackHistory(previewFirst: Bool = false) {
         guard connectionStatus == "已连接" else {
             playbackHistoryStatus = "Sony 未连接"
             log("[History-iOS] sync skipped reason=not connected")
             return
         }
-        guard !isPlaybackHistorySyncing else {
+        guard !isPlaybackHistorySyncing, !isLoadingMoreHistory else {
             playbackHistoryStatus = "同步中..."
             return
         }
+        guard historyPhase != .clearing else { return }
+        if historyPhase == .failed { loadCachedPlaybackHistory() }
+        if historyPhase == .loading || historyCommitPending {
+            previewAfterLoad = previewAfterLoad || previewFirst
+            syncAfterHistoryLoad = true
+            return
+        }
+        earliestOpenSession = nil
         refreshStatsAfterHistorySync = true
         playbackHistoryStatus = "同步播放历史..."
-        requestPlaybackHistorySince(afterSessionId: lastSyncedHistorySessionId)
+        if previewFirst, lastSyncedHistorySessionId == 0, playbackHistorySessions.isEmpty {
+            var id = "history-head-\(UUID().uuidString.prefix(8))"
+            #if DEBUG
+            if let historyHeadIDForTesting { id = historyHeadIDForTesting }
+            #endif
+            sendHistoryRequest(requestId: id, kind: .head, cmd: "GET_PLAY_HISTORY_PAGE",
+                               extra: ["requestId": id, "limit": 20])
+        } else {
+            requestPlaybackHistorySince(afterSessionId: lastSyncedHistorySessionId)
+        }
     }
 
     func loadMorePlaybackHistory() {
@@ -2802,12 +2978,15 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             playbackHistoryStatus = "Sony 未连接"
             return
         }
-        guard !isLoadingMoreHistory else { return }
-        let beforeSessionId = playbackHistorySessions.map(\.sessionId).min()
+        guard historyPhase != .loading, historyPhase != .failed, historyPhase != .clearing, !historyCommitPending,
+              !isLoadingMoreHistory, !isPlaybackHistorySyncing, hasOlderHistory else { return }
+        let beforeSessionId = olderHistoryCursor ?? playbackHistorySessions.last?.sessionId
         guard let beforeSessionId else {
             syncPlaybackHistory()
             return
         }
+        olderHistoryCursor = beforeSessionId
+        historyLoadRevision &+= 1
         let requestId = "history-page-\(UUID().uuidString.prefix(8))"
         log("[HistorySync] request page requestId=\(requestId) before=\(beforeSessionId)")
         sendHistoryRequest(
@@ -2851,10 +3030,21 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func clearLocalPlaybackHistory() {
+        historyPhase = .clearing
+        pendingHistoryBatch.removeAll()
+        historyLoadRevision &+= 1
+        olderHistoryCursor = nil
+        hasOlderHistory = true
         resetHistoryRequests(reason: "local cache cleared")
-        PlaybackHistoryStore.shared.clear { [weak self] in
+        PlaybackHistoryStore.shared.clearChecked { [weak self] ok in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.historyPhase = ok ? .ready : .idle
+                guard ok else {
+                    self.playbackHistoryStatus = "历史清理失败，请重试"
+                    self.loadCachedPlaybackHistory()
+                    return
+                }
                 self.playbackHistorySessions = []
                 self.playbackStats = [:]
                 self.lastSyncedHistorySessionId = 0
@@ -2865,6 +3055,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func requestPlaybackHistorySince(afterSessionId: Int64) {
+        historySinceCursor = afterSessionId
         let requestId = "history-since-\(UUID().uuidString.prefix(8))"
         log("[HistorySync] request since requestId=\(requestId) after=\(afterSessionId)")
         sendHistoryRequest(
@@ -2887,7 +3078,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     ) {
         pendingHistoryRequests[requestId] = kind
         switch kind {
-        case .since: isPlaybackHistorySyncing = true
+        case .head, .since: isPlaybackHistorySyncing = true
         case .page: isLoadingMoreHistory = true
         case .stats: break
         }
@@ -2902,8 +3093,11 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             guard let self, self.historyTransferToken == token else { return }
             self.failHistoryRequest(requestId, reason: "请求超时，请重试")
         }
+        guard pendingHistoryRequests[requestId] != nil else { return }
         historyRequestTimeouts[requestId] = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + responseTimeout(default: 30), execute: timeout)
+        let budget: TimeInterval
+        if case .head = kind { budget = 4 } else { budget = 30 }
+        DispatchQueue.main.asyncAfter(deadline: .now() + responseTimeout(default: budget), execute: timeout)
     }
 
     private func removeHistoryRequest(_ requestId: String) -> HistoryRequestKind? {
@@ -2920,7 +3114,11 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         playbackHistoryStatus = "同步失败：\(reason)"
         log("[HistorySync] failed requestId=\(requestId) reason=\(reason)")
         switch kind {
+        case .head:
+            requestPlaybackHistorySince(afterSessionId: lastSyncedHistorySessionId)
         case .since:
+            discardHistoryPreview()
+            commitHistoryBatch()
             isPlaybackHistorySyncing = false
             refreshStatsAfterHistorySync = false
         case .page:
@@ -2932,6 +3130,10 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
 
     private func resetHistoryRequests(reason: String) {
         historyTransferToken = UUID()
+        previewAfterLoad = false
+        discardHistoryPreview()
+        syncAfterHistoryLoad = false
+        commitHistoryBatch()
         let hadRequests = !pendingHistoryRequests.isEmpty
         for requestId in Array(pendingHistoryRequests.keys) { _ = removeHistoryRequest(requestId) }
         historyPayloads.removeAll()
@@ -3149,9 +3351,9 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             handoffId: handoff?.handoffId,
             triggerType: handoff?.triggerType.rawValue
         )
-        if request.cmd == "SET_VOLUME" {
-            volumeWriteInFlightSeq = request.seq
-            lastVolumeSendAtMs = writeBeginMs
+        if request.cmd == "SET_VOLUME", let value = request.volumeValue {
+            volumeInteraction.started(seq: request.seq, value: value, nowMs: writeBeginMonoMs)
+            if request.volumeReason == "final" { refreshVolume(after: 0.3) }
         }
         ctrlLog(
             "[CTRL-iOS] write begin seq=\(request.seq) cmd=\(request.cmd) " +
@@ -3293,9 +3495,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func seekToLyricLine(_ timeMs: Int64) {
         let targetPosition = timeMs.clamped(to: 0...max(durationMs, 0))
-        positionMs = targetPosition
-        displayPositionMs = targetPosition
-        seekPositionMs = targetPosition
+        playhead = Playhead(targetPosition)
         basePlaybackPositionMs = targetPosition
         playbackAnchorElapsedMs = progressTimeMs()
         log("[iOS][Seek] lyric line position=\(targetPosition)")
@@ -3305,20 +3505,54 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func requestFullLyricsOptionalFieldsIfNeeded(displayMode: LyricDisplayMode) {
+        demandedLyricDisplay = displayMode
         let trackID = currentTrackID
-        guard !trackID.isEmpty else { return }
-        guard fullLyricsTrackId == trackID, !fullLyrics.isEmpty else { return }
-        var modes: [LyricSecondaryMode] = []
-        if displayMode.showsTranslation {
-            modes.append(.translation)
+        for mode in LyricSecondaryMode.allCases where !mode.isVisible(in: displayMode) {
+            // Keep a started transfer fenced until its End. Drop only unsent
+            // languages and delayed automatic retries when the user hides them.
+            guard activeLyricSecondaryRequest?.mode != mode else { continue }
+            pendingLyricSecondaryModes.removeAll { $0 == mode }
+            scheduledSecondaryRetries.removeValue(forKey: mode)
+            let key = lyricSecondaryKey(trackID: trackID, mode: mode)
+            requestedLyricSecondaryKeys.remove(key)
+            lyricSecondaryRetryCounts.removeValue(forKey: key)
+            switch secondaryState(mode) {
+            case .queued, .waitingForDocument, .retrying, .loading:
+                setLyricSecondaryState(.idle, mode: mode)
+            default: break
+            }
         }
-        if displayMode.showsRomanization {
-            modes.append(.romanization)
+        fulfillSecondaryDemand()
+    }
+
+    private func secondaryState(_ mode: LyricSecondaryMode) -> LyricSecondaryLoadState {
+        mode == .translation ? translationLyricsState : romanizationLyricsState
+    }
+
+    private var hasAuthoritativeDocument: Bool {
+        !currentTrackID.isEmpty && fullLyricsTrackId == currentTrackID &&
+            isFullLyricsCurrent && !fullLyrics.isEmpty && completedFullLyricsTrackIDs.contains(currentTrackID)
+    }
+
+    private func fulfillSecondaryDemand() {
+        for mode in LyricSecondaryMode.allCases where mode.isVisible(in: demandedLyricDisplay) {
+            guard hasAuthoritativeDocument else {
+                if secondaryState(mode) == .idle { setLyricSecondaryState(.waitingForDocument, mode: mode) }
+                continue
+            }
+            enqueueLyricSecondaryIfNeeded(mode: mode, trackID: currentTrackID)
         }
-        guard !modes.isEmpty else { return }
-        for mode in modes {
-            enqueueLyricSecondaryIfNeeded(mode: mode, trackID: trackID)
-        }
+        requestNextLyricSecondaryIfPossible()
+    }
+
+    func retryLyricSecondary(_ mode: LyricSecondaryMode, attempt: UUID) {
+        guard hasAuthoritativeDocument, mode.isVisible(in: demandedLyricDisplay),
+              case .failed(_, let active) = secondaryState(mode), active == attempt else { return }
+        let key = lyricSecondaryKey(trackID: currentTrackID, mode: mode)
+        // An explicit tap retries this one failed attempt. Automatic mode
+        // changes still respect the failure cooldown.
+        lyricSecondaryFailureCooldownUntilMs.removeValue(forKey: key)
+        enqueueLyricSecondaryIfNeeded(mode: mode, trackID: currentTrackID)
         requestNextLyricSecondaryIfPossible()
     }
 
@@ -3342,7 +3576,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         }
         requestedLyricSecondaryKeys.insert(key)
         pendingLyricSecondaryModes.append(mode)
-        setLyricSecondaryState(.loading, mode: mode)
+        setLyricSecondaryState(.queued, mode: mode)
         log("[Lyrics-iOS] secondary queued mode=\(mode.rawValue) trackId=\(trackID)")
     }
 
@@ -3351,9 +3585,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         guard lyricSecondaryTransfer == nil else { return }
         guard !pendingLyricSecondaryModes.isEmpty else { return }
         let trackID = currentTrackID
-        guard !trackID.isEmpty,
-              fullLyricsTrackId == trackID,
-              !fullLyrics.isEmpty else { return }
+        guard hasAuthoritativeDocument else { return }
         if isInStartupLoadWindow() {
             let delay = startupLoadRemainingDelay()
             guard lyricSecondaryDeferredRequestWorkItem == nil else { return }
@@ -3375,16 +3607,20 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             connectionAttemptId: connectionAttemptId,
             retryCount: lyricSecondaryRetryCounts[key] ?? 0
         )
+        secondaryDeadline = SecondaryProgressDeadline(started: monotonicTimeMs())
         activeLyricSecondaryRequest = request
-        setLyricSecondaryState(.loading, mode: mode)
+        setLyricSecondaryState(request.retryCount == 0 ? .loading : .retrying, mode: mode)
         log("[Lyrics-iOS] secondary request mode=\(mode.rawValue) trackId=\(trackID)")
-        sendCommand(
+        let sent = sendCommand(
             cmd: "GET_LYRIC_SECONDARY",
-            extra: [
-                "trackId": trackID,
-                "mode": mode.rawValue
-            ]
+            extra: ["trackId": trackID, "mode": mode.rawValue]
         )
+        guard activeLyricSecondaryRequest?.token == request.token else { return }
+        guard sent else {
+            handleLyricSecondaryFailure(trackID: trackID, mode: mode, reason: "send rejected",
+                                        explicitlyUnavailable: false)
+            return
+        }
         scheduleLyricSecondaryStartTimeout(for: request)
         scheduleLyricSecondaryTotalTimeout(for: request)
     }
@@ -3428,23 +3664,26 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func scheduleLyricSecondaryIdleTimeout(for request: LyricSecondaryRequest) {
-        lyricSecondaryIdleTimeoutWorkItem?.cancel()
+        guard lyricSecondaryIdleTimeoutWorkItem == nil else { return }
+        #if DEBUG
+        secondaryIdleSchedulesForTesting += 1
+        #endif
+        let delay = secondaryDeadline.remaining(at: monotonicTimeMs())
         let item = DispatchWorkItem { [weak self] in
-            guard let self,
-                  self.activeLyricSecondaryRequest?.token == request.token,
+            guard let self, self.activeLyricSecondaryRequest?.token == request.token,
                   self.lyricSecondaryTransfer?.requestToken == request.token else { return }
-            self.handleLyricSecondaryFailure(
-                trackID: request.trackId,
-                mode: request.mode,
-                reason: "chunk idle timeout",
-                explicitlyUnavailable: false
-            )
+            self.lyricSecondaryIdleTimeoutWorkItem = nil
+            // Genuine progress only moves the deadline. Re-arm once at the
+            // previous deadline instead of creating one work item per part.
+            if self.secondaryDeadline.valid(at: self.monotonicTimeMs()) {
+                self.scheduleLyricSecondaryIdleTimeout(for: request)
+                return
+            }
+            self.handleLyricSecondaryFailure(trackID: request.trackId, mode: request.mode,
+                                            reason: "chunk idle timeout", explicitlyUnavailable: false)
         }
         lyricSecondaryIdleTimeoutWorkItem = item
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + .milliseconds(Int(LYRIC_SECONDARY_IDLE_TIMEOUT_MS)),
-            execute: item
-        )
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(delay)), execute: item)
     }
 
     private func scheduleLyricSecondaryTotalTimeout(for request: LyricSecondaryRequest) {
@@ -3479,7 +3718,8 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         trackID: String,
         mode: LyricSecondaryMode,
         reason: String,
-        explicitlyUnavailable: Bool
+        explicitlyUnavailable: Bool,
+        retryable: Bool = true
     ) {
         guard trackID == currentTrackID else { return }
         let key = lyricSecondaryKey(trackID: trackID, mode: mode)
@@ -3487,30 +3727,46 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             lyricSecondaryRetryCounts[key] ?? 0
         let action = LyricSecondaryRetryPolicy.action(
             explicitlyUnavailable: explicitlyUnavailable,
-            retryCount: retryCount
+            retryCount: retryCount,
+            maximumRetries: retryable ? LYRIC_SECONDARY_MAX_RETRIES : 0
         )
         cancelLyricSecondaryTimeouts()
         activeLyricSecondaryRequest = nil
         lyricSecondaryTransfer = nil
 
+        if !explicitlyUnavailable && !mode.isVisible(in: demandedLyricDisplay) {
+            requestedLyricSecondaryKeys.remove(key)
+            lyricSecondaryRetryCounts.removeValue(forKey: key)
+            setLyricSecondaryState(.idle, mode: mode)
+            requestNextLyricSecondaryIfPossible()
+            return
+        }
         switch action {
         case .retry:
             let nextRetry = retryCount + 1
             lyricSecondaryRetryCounts[key] = nextRetry
-            if !pendingLyricSecondaryModes.contains(mode) {
-                pendingLyricSecondaryModes.insert(mode, at: 0)
-            }
-            setLyricSecondaryState(.loading, mode: mode)
-            log(
-                "[Lyrics-iOS] secondary retry mode=\(mode.rawValue) " +
-                    "attempt=\(nextRetry) reason=\(reason)"
-            )
+            let retryToken = UUID()
+            scheduledSecondaryRetries[mode] = retryToken
+            setLyricSecondaryState(.retrying, mode: mode)
+            log("[Lyrics-iOS] secondary retry mode=\(mode.rawValue) attempt=\(nextRetry) reason=\(reason)")
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                guard let self, self.currentTrackID == trackID else { return }
+                guard let self, self.currentTrackID == trackID,
+                      self.scheduledSecondaryRetries[mode] == retryToken,
+                      mode.isVisible(in: self.demandedLyricDisplay) else { return }
+                self.scheduledSecondaryRetries.removeValue(forKey: mode)
+                self.pendingLyricSecondaryModes.append(mode)
                 self.requestNextLyricSecondaryIfPossible()
             }
+            requestNextLyricSecondaryIfPossible()
             return
         case .markUnavailable:
+            // A definitive response supersedes provisional text for this mode.
+            if fullLyrics.contains(where: { mode == .translation ? $0.translation != nil : $0.romanization != nil }) {
+                mergeLyricSecondary([:], mode: mode, trackID: trackID)
+                saveFullLyricsCacheIfCurrent(reason: "secondary unavailable")
+                scheduleLastNowPlayingSnapshotSave(reason: "secondary unavailable", force: true)
+            }
+            requestedLyricSecondaryKeys.remove(key)
             completedLyricSecondaryKeys.insert(key)
             lyricSecondaryRetryCounts.removeValue(forKey: key)
             setLyricSecondaryState(.unavailable, mode: mode)
@@ -3530,13 +3786,26 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
 
     func beginSeeking() {
         guard durationMs > 0 else { return }
-        isSeeking = true
-        seekPositionMs = displayPositionMs
+        var next = playhead
+        next.seeking = true
+        next.seek = displayPositionMs
+        playhead = next
     }
 
     func updateSeekPosition(_ value: Double) {
+        guard isSeeking, value.isFinite else { return }
         let maximum = max(durationMs, 0)
-        seekPositionMs = Int64(value.rounded()).clamped(to: 0...maximum)
+        let target = max(0, value.rounded())
+        playhead.seek = target >= Double(maximum) ? maximum : Int64(target)
+    }
+
+    func cancelSeeking() {
+        guard isSeeking else { return }
+        var next = playhead
+        next.seeking = false
+        next.seek = next.display
+        playhead = next
+        updateInterpolatedProgress()
     }
 
     func finishSeeking() {
@@ -3544,11 +3813,9 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         let targetPosition = seekPositionMs.clamped(
             to: 0...max(durationMs, 0)
         )
-        positionMs = targetPosition
-        displayPositionMs = targetPosition
+        playhead = Playhead(targetPosition)
         basePlaybackPositionMs = targetPosition
         playbackAnchorElapsedMs = progressTimeMs()
-        isSeeking = false
         resetCurrentWordFence()
         log("[iOS][Seek] user set position=\(targetPosition)")
         updateLiveActivity(force: true, reason: "seek")
@@ -3557,82 +3824,65 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     func beginVolumeSeeking() {
-        guard volumeMax > 0 else { return }
-        if !isVolumeSeeking {
-            volumeSeekValue = volumeCurrent
-            pendingRemoteVolumeValue = nil
-        }
-        isVolumeSeeking = true
+        guard volumeMax > 0, !isVolumeSeeking else { return }
+        volumeInteraction.begin()
         log("[VOL-iOS] drag begin value=\(volumeSeekValue)")
     }
 
     func updateVolumeSeekValue(_ value: Double) {
-        if !isVolumeSeeking {
-            beginVolumeSeeking()
+        guard volumeInteraction.drag(value, nowMs: monotonicTimeMs()) else { return }
+        volumeSettleWorkItem?.cancel()
+        volumeRefreshWorkItem?.cancel()
+        flushPendingVolumeIfPossible()
+    }
+
+    func cancelVolumeSeeking() {
+        guard isVolumeSeeking else { return }
+        volumeInteraction.cancel()
+        if volumeInteraction.pending == nil {
+            volumeThrottleWorkItem?.cancel()
+            volumeThrottleWorkItem = nil
         }
-        let targetVolume = Int(value.rounded()).clamped(to: 0...max(volumeMax, 0))
-        guard targetVolume != volumeSeekValue else { return }
-        volumeSeekValue = targetVolume
-        log("[VOL-iOS] drag value=\(targetVolume)")
-        requestSetVolume(targetVolume, reason: "drag", forceFinal: false)
     }
 
     func finishVolumeSeeking() {
-        guard volumeMax > 0 else { return }
-        let targetVolume = volumeSeekValue.clamped(to: 0...volumeMax)
-        volumeCurrent = targetVolume
-        isVolumeSeeking = false
-        log("[VOL-iOS] drag end value=\(targetVolume)")
-        requestSetVolume(targetVolume, reason: "final", forceFinal: true)
-        refreshVolume(after: 0.3)
+        guard isVolumeSeeking else { return }
+        let now = monotonicTimeMs()
+        volumeInteraction.finish(nowMs: now)
+        log("[VOL-iOS] drag end value=\(volumeSeekValue)")
+        flushPendingVolumeIfPossible()
+        guard let deadline = volumeInteraction.holdUntilMs else { return }
+        volumeSettleWorkItem?.cancel()
+        let epoch = connectionTransportEpoch
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.connectionTransportEpoch == epoch,
+                  self.volumeInteraction.holdUntilMs == deadline else { return }
+            self.volumeSettleWorkItem = nil
+            self.volumeInteraction.expireHold(nowMs: self.monotonicTimeMs())
+        }
+        volumeSettleWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(max(0, deadline - now))), execute: item)
     }
 
-    private func requestSetVolume(_ value: Int, reason: String, forceFinal: Bool) {
-        guard volumeMax > 0 else {
-            log("[VOL-iOS] dropped reason=no volume max value=\(value)")
-            return
+    private func receiveVolume(_ object: [String: Any]) {
+        let hadHold = volumeInteraction.holdUntilMs != nil
+        volumeInteraction.receive(current: Self.intValue(object["current"]),
+                                  maximum: Self.intValue(object["max"]), nowMs: monotonicTimeMs())
+        if hadHold && volumeInteraction.holdUntilMs == nil {
+            volumeSettleWorkItem?.cancel()
+            volumeSettleWorkItem = nil
+            volumeRefreshWorkItem?.cancel()
+            volumeRefreshWorkItem = nil
         }
-        let targetVolume = value.clamped(to: 0...volumeMax)
-        let nowMs = currentTimeMs()
-        if !forceFinal, lastVolumeRequestedValue == targetVolume {
-            return
+        if volumeInteraction.pending == nil {
+            volumeThrottleWorkItem?.cancel()
+            volumeThrottleWorkItem = nil
         }
-        lastVolumeRequestedValue = targetVolume
-
-        guard sonyPeripheral?.state == .connected else {
-            clearPendingVolume()
-            log("[VOL-iOS] dropped reason=\(isReconnectInProgress ? "reconnecting" : "not connected") value=\(targetVolume)")
-            return
-        }
-        guard sonyCommandCharacteristic != nil else {
-            clearPendingVolume()
-            log("[VOL-iOS] dropped reason=\(isReconnectInProgress ? "reconnecting" : "characteristic not ready") value=\(targetVolume)")
-            return
-        }
-
-        let throttleRemainingMs = VOLUME_SEND_THROTTLE_MS - (nowMs - lastVolumeSendAtMs)
-        if !forceFinal, throttleRemainingMs > 0 {
-            setPendingVolume(targetVolume, reason: reason, isFinal: false, nowMs: nowMs)
-            log("[VOL-iOS] send throttled value=\(targetVolume)")
-            schedulePendingVolumeFlush(afterMs: throttleRemainingMs)
-            return
-        }
-
-        if volumeWriteInFlightSeq != nil ||
-            !commandWriteInflight.isEmpty ||
-            !pendingCommandWrites.isEmpty {
-            setPendingVolume(targetVolume, reason: reason, isFinal: forceFinal, nowMs: nowMs)
-            log(
-                "[VOL-iOS] send throttled value=\(targetVolume) " +
-                    "reason=\(volumeWriteInFlightSeq == nil ? "command in flight" : "volume in flight")"
-            )
-            return
-        }
-
-        sendSetVolumeNow(value: targetVolume, reason: reason, forceFinal: forceFinal)
+        log("[Status] volumeState current=\(volumeCurrent) max=\(volumeMax)")
     }
 
-    private func sendSetVolumeNow(value: Int, reason: String, forceFinal: Bool) {
+    private func sendSetVolumeNow(_ request: VolumeInteraction.Request) {
+        let value = request.value
         let seq = nextCommandSeq()
         let startMs = currentTimeMs()
         let payload: [String: Any] = [
@@ -3642,6 +3892,15 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
             "seq": seq
         ]
 
+        #if DEBUG
+        if let sender = commandSenderForTesting {
+            volumeInteraction.started(seq: seq, value: value, nowMs: monotonicTimeMs())
+            let success = sender("SET_VOLUME", payload)
+            volumeInteraction.completed(seq: seq, success: success)
+            if request.final { refreshVolume(after: 0.3) }
+            return
+        }
+        #endif
         guard JSONSerialization.isValidJSONObject(payload),
               let data = try? JSONSerialization.data(withJSONObject: payload),
               let text = String(data: data, encoding: .utf8) else {
@@ -3672,90 +3931,44 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
                 enqueuedMonoMs: monotonicTimeMs(),
                 isControl: true,
                 volumeValue: value,
-                volumeReason: forceFinal ? "final" : reason
+                volumeReason: request.final ? "final" : "drag"
             )
         )
     }
 
-    private func setPendingVolume(_ value: Int, reason: String, isFinal: Bool, nowMs: Int64) {
-        latestPendingVolumeValue = value
-        latestPendingVolumeReason = reason
-        latestPendingVolumeIsFinal = isFinal
-        latestPendingVolumeCreatedAtMs = nowMs
-    }
-
-    private func clearPendingVolume() {
-        latestPendingVolumeValue = nil
-        latestPendingVolumeReason = ""
-        latestPendingVolumeIsFinal = false
-        latestPendingVolumeCreatedAtMs = 0
+    private func resetVolumeInteraction() {
+        volumeInteraction = VolumeInteraction()
         volumeThrottleWorkItem?.cancel()
         volumeThrottleWorkItem = nil
-    }
-
-    private func schedulePendingVolumeFlush(afterMs: Int64) {
-        volumeThrottleWorkItem?.cancel()
-        let workItem = DispatchWorkItem { [weak self] in
-            self?.flushPendingVolumeIfPossible()
-        }
-        volumeThrottleWorkItem = workItem
-        DispatchQueue.main.asyncAfter(
-            deadline: .now() + Double(max(afterMs, 0)) / 1_000.0,
-            execute: workItem
-        )
+        volumeRefreshWorkItem?.cancel()
+        volumeRefreshWorkItem = nil
+        volumeSettleWorkItem?.cancel()
+        volumeSettleWorkItem = nil
     }
 
     private func flushPendingVolumeIfPossible() {
-        guard let value = latestPendingVolumeValue else { return }
-        let nowMs = currentTimeMs()
-        guard nowMs - latestPendingVolumeCreatedAtMs <= VOLUME_PENDING_TTL_MS else {
-            log("[VOL-iOS] dropped reason=pending expired value=\(value)")
-            clearPendingVolume()
+        guard volumeInteraction.pending != nil else { return }
+        volumeThrottleWorkItem?.cancel()
+        volumeThrottleWorkItem = nil
+        let busy = !commandWriteInflight.isEmpty || !pendingCommandWrites.isEmpty
+        switch volumeInteraction.next(nowMs: monotonicTimeMs(), busy: busy) {
+        case .none:
             return
-        }
-        guard sonyPeripheral?.state == .connected else {
-            log("[VOL-iOS] dropped reason=not connected value=\(value)")
-            clearPendingVolume()
-            return
-        }
-        guard isConnectionHealthyOrSuspect else {
-            log("[VOL-iOS] dropped reason=unhealthy health=\(connectionHealthState) value=\(value)")
-            clearPendingVolume()
-            return
-        }
-        guard sonyCommandCharacteristic != nil else {
-            log("[VOL-iOS] dropped reason=characteristic not ready value=\(value)")
-            clearPendingVolume()
-            return
-        }
-        guard volumeWriteInFlightSeq == nil,
-              commandWriteInflight.isEmpty,
-              pendingCommandWrites.isEmpty else {
-            return
-        }
-        if !latestPendingVolumeIsFinal {
-            let throttleRemainingMs = VOLUME_SEND_THROTTLE_MS - (nowMs - lastVolumeSendAtMs)
-            if throttleRemainingMs > 0 {
-                schedulePendingVolumeFlush(afterMs: throttleRemainingMs)
-                return
+        case .wait(let remaining):
+            let epoch = connectionTransportEpoch
+            let item = DispatchWorkItem { [weak self] in
+                guard let self, self.connectionTransportEpoch == epoch else { return }
+                self.flushPendingVolumeIfPossible()
             }
-            guard isVolumeSeeking else {
-                log("[VOL-iOS] dropped reason=drag ended value=\(value)")
-                clearPendingVolume()
-                return
-            }
+            volumeThrottleWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(remaining)), execute: item)
+        case .send(let request):
+            sendSetVolumeNow(request)
         }
-
-        let reason = latestPendingVolumeReason.isEmpty ? "drag" : latestPendingVolumeReason
-        let isFinal = latestPendingVolumeIsFinal
-        clearPendingVolume()
-        sendSetVolumeNow(value: value, reason: reason, forceFinal: isFinal)
     }
 
     private func handleVolumeWriteCompletion(seq: UInt64, error: Error?, costMs: Int64) {
-        if volumeWriteInFlightSeq == seq {
-            volumeWriteInFlightSeq = nil
-        }
+        volumeInteraction.completed(seq: seq, success: error == nil)
         let errorText = error?.localizedDescription ?? "nil"
         log("[VOL-iOS] didWrite seq=\(seq) costMs=\(costMs) error=\(errorText)")
         flushPendingVolumeIfPossible()
@@ -3817,7 +4030,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         resetMediaFieldDumpTransfer()
         resetTrackInfoTransfer()
         resetFullLyricsTransfer()
-        requestedFullLyricsTrackIDs.removeAll()
+        invalidateLyricsIdentity()
         isRemoteLogTransferInProgress = false
         isMediaFieldDumpReceiving = false
         mediaFieldDumpProgressText = ""
@@ -3869,9 +4082,15 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func refreshVolume(after delay: TimeInterval) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.sendGetVolume()
+        volumeRefreshWorkItem?.cancel()
+        let epoch = connectionTransportEpoch
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.connectionTransportEpoch == epoch else { return }
+            self.volumeRefreshWorkItem = nil
+            self.sendGetVolume()
         }
+        volumeRefreshWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
 
     private func configurePeripheralService() {
@@ -4297,7 +4516,7 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
                 connectionHealthStaleCount += 1
             }
         }
-        connectionHealthState = state.rawValue
+        if connectionHealthState != state.rawValue { connectionHealthState = state.rawValue }
         updateConnectionHealthDebugFields()
         refreshLiveActivityControlStatus()
         refreshConnectionDisplayState(reason: "health \(state.rawValue) \(reason)")
@@ -4582,17 +4801,18 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         )
     }
 
-    private func markStatusNotifyReceived(type: String) {
-        let now = Date()
+    private func markStatusNotifyReceived(type: String, now: Date = Date()) {
         let completesForegroundValidation = foregroundValidationPending &&
             appLifecycleState == "active"
-        let highVolume = isHighVolumeNotifyType(type)
+        let highVolume = Self.isHighVolumeNotifyType(type)
         if !highVolume {
             log("[BLE-Health] notify received type=\(type)")
         }
         if let lastStatusNotifyAt {
             let gapMs = Int64(now.timeIntervalSince(lastStatusNotifyAt) * 1_000)
-            connectionHealthMaxNotifyGapMs = max(connectionHealthMaxNotifyGapMs, gapMs)
+            if gapMs > connectionHealthMaxNotifyGapMs {
+                connectionHealthMaxNotifyGapMs = gapMs
+            }
         }
         lastStatusNotifyAt = now
         if type == "playbackState" {
@@ -4624,7 +4844,16 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
-    private func isHighVolumeNotifyType(_ type: String) -> Bool {
+    // Parse JSON once. Only materialize an additional UTF-8 string for
+    // diagnostics which actually include the payload (also invalid JSON).
+    static func statusLogText(_ data: Data, type: String?) -> String? {
+        if let type, type == "albumArtChunk" || type == "trackInfoChunk" || isHighVolumeNotifyType(type) {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func isHighVolumeNotifyType(_ type: String) -> Bool {
         type == "albumArtBinaryChunk" ||
             type == "fullLyricsBinaryChunk" ||
             type == "fullLyricsChunk" ||
@@ -4919,24 +5148,15 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
         realtimeHandoffCorrelation.reset()
         liveActivityControlInFlightSeq = nil
         liveActivityControlWriteStartedAtMs = 0
-        clearPendingVolume()
+        // A disconnected seek remains a local edit. Only a new song, an
+        // explicit finish, or an empty track may replace the user's thumb.
+        resetVolumeInteraction()
         albumArtReceiver.resetForConnectionLoss(reason: reason)
         resetRemoteLogTransfer()
         resetMediaFieldDumpTransfer()
         resetTrackInfoTransfer()
         resetFullLyricsTransfer()
-        cancelLyricSecondaryTimeouts()
-        lyricSecondaryDeferredRequestWorkItem?.cancel()
-        lyricSecondaryDeferredRequestWorkItem = nil
-        activeLyricSecondaryRequest = nil
-        lyricSecondaryTransfer = nil
-        pendingLyricSecondaryModes.removeAll()
-        requestedLyricSecondaryKeys.removeAll()
-        completedLyricSecondaryKeys.removeAll()
-        lyricSecondaryRetryCounts.removeAll()
-        lyricSecondaryFailureCooldownUntilMs.removeAll()
-        translationLyricsState = .idle
-        romanizationLyricsState = .idle
+        invalidateLyricsIdentity()
         isRemoteLogTransferInProgress = false
         isMediaFieldDumpReceiving = false
         mediaFieldDumpProgressText = ""
@@ -5102,6 +5322,9 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
 
     @objc private func appDidEnterBackground() {
         updateAppLifecycleState(.background, emitLog: true)
+        if isPlaybackHistorySyncing || syncAfterHistoryLoad {
+            resetHistoryRequests(reason: "background")
+        }
         pauseConnectionWatchdogsForLifecycle(reason: "did enter background")
     }
 
@@ -5350,9 +5573,11 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private var liveActivityBleReady: Bool {
-        centralManager.state == .poweredOn &&
-            sonyPeripheral?.state == .connected &&
+        // Do not instantiate a lazy central just to report "not ready"
+        // when there is no peripheral. Its first state callback is async.
+        sonyPeripheral?.state == .connected &&
             sonyCommandCharacteristic != nil &&
+            centralManager.state == .poweredOn &&
             connectionStatus == "已连接" &&
             isConnectionHealthyOrSuspect
     }
@@ -5429,9 +5654,11 @@ final class BLETestManager: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     private func refreshLiveActivityControlStatus() {
-        liveActivityControlStatus.bridgeRegistered = LiveActivityCommandBridge.shared.isRegistered
-        liveActivityControlStatus.bleReady = liveActivityBleReady
-        liveActivityControlStatus.inFlight = liveActivityControlInFlightSeq != nil
+        var next = liveActivityControlStatus
+        next.bridgeRegistered = LiveActivityCommandBridge.shared.isRegistered
+        next.bleReady = liveActivityBleReady
+        next.inFlight = liveActivityControlInFlightSeq != nil
+        if next != liveActivityControlStatus { liveActivityControlStatus = next }
     }
 
     private func liveActivityDebounceMs(for command: LiveActivityControlCommand) -> Int64 {
@@ -5938,7 +6165,6 @@ extension BLETestManager: CBCentralManagerDelegate {
         stopHealthMonitoring(reason: "didDisconnect")
         setConnectionHealth(.disconnected, reason: "didDisconnect")
         clearConnectionTransports(reason: "disconnect")
-        clearPendingVolume()
 
         if systemIsReconnecting {
             setStatus("正在连接 Sony")
@@ -6175,7 +6401,6 @@ extension BLETestManager: CBPeripheralDelegate {
             negotiatedV3Features = []
             serverSessionId = "-"
             capabilitiesServerSessionID = "-"
-            lastServerEventSequence = 0
             eventSequenceDiagnostics.reset()
             lastMediaLoadStateKeyByResource.removeAll()
             resetClockSync(reason: "notify subscribed")
@@ -6324,7 +6549,7 @@ extension BLETestManager: CBPeripheralDelegate {
             let decodeState = AppPerformanceLog.protocolSignposter.beginInterval("Status JSON Decode")
             let objectBox = BLEProtocolV3Parser.jsonObject(from: data).map(BLEStatusObjectBox.init)
             let type = objectBox?.value["type"] as? String
-            let text = String(data: data, encoding: .utf8)
+            let text = Self.statusLogText(data, type: type)
             AppPerformanceLog.protocolSignposter.endInterval("Status JSON Decode", decodeState)
             let decodeEndedMonoMs = self.monotonicTimeMs()
             if type == "playbackState" {
@@ -6366,7 +6591,7 @@ extension BLETestManager: CBPeripheralDelegate {
                 }
                 if type == "albumArtChunk" || type == "trackInfoChunk" {
                     self.log("[BLE] status notify received type=\(type)")
-                } else if !self.isHighVolumeNotifyType(type) {
+                } else if !Self.isHighVolumeNotifyType(type) {
                     self.log("[BLE] status notify received: \(text ?? type)")
                 }
                 self.parseStatus(object, type: type)
@@ -6404,7 +6629,6 @@ extension BLETestManager: CBPeripheralDelegate {
                 self.capabilitiesServerSessionID = ack.sessionId ?? "-"
                 if let sessionId = ack.sessionId {
                     self.serverSessionId = sessionId
-                    self.lastServerEventSequence = 0
                     self.eventSequenceDiagnostics.reset(sessionId: sessionId)
                 }
                 self.log(
@@ -6500,7 +6724,7 @@ extension BLETestManager: CBPeripheralDelegate {
                             in: .whitespacesAndNewlines
                         ).isEmpty ? "NO_LINE_AT_POSITION" : nil
                     )
-                    self.lyric = lyric
+                    if self.lyric != lyric { self.lyric = lyric }
                     let lyricEmpty = lyric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     if !lyricEmpty {
                         RealtimeTraceStore.shared.record(
@@ -6553,9 +6777,7 @@ extension BLETestManager: CBPeripheralDelegate {
                     }
                 }
                 if !self.isSeeking {
-                    self.positionMs = calibratedPositionMs
-                    self.displayPositionMs = calibratedPositionMs
-                    self.seekPositionMs = calibratedPositionMs
+                    self.playhead = Playhead(calibratedPositionMs)
                     self.basePlaybackPositionMs = calibratedPositionMs
                     self.playbackAnchorElapsedMs = self.progressTimeMs()
                     self.progressAnchorTransportEpoch = transportEpoch
@@ -6735,21 +6957,7 @@ extension BLETestManager: CBPeripheralDelegate {
                 self.handleLyricSecondaryUnavailable(object, isError: true)
 
             case "volumeState":
-                self.volumeMax = Self.intValue(object["max"])
-                let remoteVolume = Self.intValue(object["current"])
-                if !self.isVolumeSeeking {
-                    self.volumeCurrent = remoteVolume
-                    self.volumeSeekValue = self.volumeCurrent
-                    self.pendingRemoteVolumeValue = nil
-                    self.log("[VOL-iOS] remote volume received value=\(remoteVolume)")
-                } else {
-                    self.pendingRemoteVolumeValue = remoteVolume
-                    self.log("[VOL-iOS] remote ignored during drag value=\(remoteVolume)")
-                }
-                self.log(
-                    "[Status] volumeState current=\(self.volumeCurrent) " +
-                        "max=\(self.volumeMax)"
-                )
+                self.receiveVolume(object)
 
             case "albumArtOffer":
                 let id = object["id"] as? String ?? ""
@@ -6918,6 +7126,14 @@ extension BLETestManager: CBPeripheralDelegate {
 
             case "playHistoryError":
                 let requestId = object["requestId"] as? String ?? ""
+                guard let kind = self.pendingHistoryRequests[requestId] else { return }
+                if let response = object["responseType"] as? String {
+                    switch kind {
+                    case .since: guard response == "playHistorySince" else { return }
+                    case .head, .page: guard response == "playHistoryPage" else { return }
+                    case .stats: guard response == "playStats" else { return }
+                    }
+                }
                 let message = object["message"] as? String ?? "unknown"
                 self.failHistoryRequest(requestId, reason: message)
 
@@ -6940,8 +7156,7 @@ extension BLETestManager: CBPeripheralDelegate {
 
         let previousSession = serverSessionId
         let observation = eventSequenceDiagnostics.observe(metadata)
-        serverSessionId = metadata.sessionId
-        lastServerEventSequence = eventSequenceDiagnostics.highestSequence
+        if previousSession != metadata.sessionId { serverSessionId = metadata.sessionId }
         switch observation {
         case .first, .inOrder:
             break
@@ -7111,7 +7326,13 @@ extension BLETestManager: CBPeripheralDelegate {
         let size = Self.intValue(object["size"])
         let chunks = Self.intValue(object["chunks"])
         guard pendingHistoryRequests[requestId] != nil else { return }
-        guard !responseType.isEmpty, size > 0, chunks > 0 else {
+        if let old = historyPayloads[requestId] {
+            if old.responseType != responseType || old.expectedSize != size || old.expectedChunks != chunks {
+                failHistoryRequest(requestId, reason: "历史分包头冲突")
+            }
+            return
+        }
+        guard !responseType.isEmpty, (1...1_048_576).contains(size), (1...65_536).contains(chunks) else {
             log("[HistorySync] invalid payload start")
             failHistoryRequest(requestId, reason: "无效的历史分包信息")
             return
@@ -7136,6 +7357,15 @@ extension BLETestManager: CBPeripheralDelegate {
             failHistoryRequest(requestId, reason: "无效的历史分包")
             return
         }
+        if let previous = assembly.chunks[index] {
+            if previous != chunk { failHistoryRequest(requestId, reason: "历史分包内容冲突") }
+            return
+        }
+        guard !chunk.isEmpty, assembly.receivedBytes + chunk.count <= assembly.expectedSize else {
+            failHistoryRequest(requestId, reason: "历史分包长度异常")
+            return
+        }
+        assembly.receivedBytes += chunk.count
         assembly.chunks[index] = chunk
         historyPayloads[requestId] = assembly
     }
@@ -7143,6 +7373,7 @@ extension BLETestManager: CBPeripheralDelegate {
     private func handleHistoryPayloadEnd(_ object: [String: Any]) {
         let requestId = object["requestId"] as? String ?? ""
         guard let assembly = historyPayloads.removeValue(forKey: requestId),
+              object["responseType"] == nil || object["responseType"] as? String == assembly.responseType,
               assembly.chunks.count == assembly.expectedChunks else {
             log("[HistorySync] payload end missing chunks requestId=\(requestId)")
             failHistoryRequest(requestId, reason: "历史分包不完整，请重试")
@@ -7192,7 +7423,7 @@ extension BLETestManager: CBPeripheralDelegate {
         let expectedType: String
         switch kind {
         case .since: expectedType = "playHistorySince"
-        case .page: expectedType = "playHistoryPage"
+        case .head, .page: expectedType = "playHistoryPage"
         case .stats: expectedType = "playStats"
         }
         guard type == expectedType else {
@@ -7203,17 +7434,90 @@ extension BLETestManager: CBPeripheralDelegate {
         switch type {
         case "playHistoryPage", "playHistorySince":
             let sessions = decodeHistorySessions(object["items"] as? [[String: Any]] ?? [])
-            PlaybackHistoryStore.shared.mergeSessions(sessions) { [weak self] merged in
-                DispatchQueue.main.async {
-                    guard let self, self.historyTransferToken == token,
-                          self.pendingHistoryRequests[requestId] != nil else { return }
-                    self.playbackHistorySessions = merged
-                    self.handleHistoryRequestCompletion(
-                        type: type,
-                        requestId: requestId,
-                        received: sessions.count,
-                        response: object
-                    )
+            historyLoadRevision &+= 1
+            if case .head = kind {
+                let ids = sessions.map(\.sessionId)
+                let next = object["nextBeforeSessionId"]
+                guard let items = object["items"] as? [[String: Any]], items.count == ids.count,
+                      ids.count <= 20, zip(ids, ids.dropFirst()).allSatisfy({ $0 > $1 }),
+                      let more = object["hasMore"] as? Bool,
+                      ids.isEmpty ? (!more && (next == nil || next is NSNull))
+                                  : Self.int64Value(next) == ids.last else {
+                    failHistoryRequest(requestId, reason: "历史预览游标异常")
+                    return
+                }
+                _ = removeHistoryRequest(requestId)
+                latestPreview = sessions
+                coldCommitted = []
+                playbackHistorySessions = sessions
+                if historyTransferToken == token {
+                    requestPlaybackHistorySince(afterSessionId: lastSyncedHistorySessionId)
+                }
+                return
+            }
+            if case .page = kind {
+                guard let before = olderHistoryCursor,
+                      let items = object["items"] as? [[String: Any]],
+                      items.count == sessions.count,
+                      sessions.allSatisfy({ $0.sessionId < before }),
+                      Set(sessions.map(\.sessionId)).count == sessions.count,
+                      !(object["hasMore"] as? Bool == true && sessions.isEmpty) else {
+                    failHistoryRequest(requestId, reason: "历史分页游标未推进")
+                    return
+                }
+                let next = sessions.map(\.sessionId).min()
+                if let supplied = object["nextBeforeSessionId"], !(supplied is NSNull),
+                   Self.int64Value(supplied) != next {
+                    failHistoryRequest(requestId, reason: "历史分页游标不匹配")
+                    return
+                }
+                // Keep an independent, bounded browsing window. The disk cache retains recent rows.
+                let older = sessions.sorted { $0.sessionId > $1.sessionId }
+                playbackHistorySessions = Array((playbackHistorySessions + older).suffix(PlaybackHistoryStore.maxSessions))
+                olderHistoryCursor = next ?? before
+                hasOlderHistory = (object["hasMore"] as? Bool ?? !older.isEmpty) && !older.isEmpty
+                _ = removeHistoryRequest(requestId)
+                isLoadingMoreHistory = false
+                playbackHistoryStatus = older.isEmpty ? "没有更多历史" : "已加载更多"
+                return
+            }
+            let last = Self.int64Value(object["lastSessionId"])
+            let more = object["hasMore"] as? Bool == true
+            guard let items = object["items"] as? [[String: Any]], items.count == sessions.count,
+                  sessions.count <= 20, Set(sessions.map { $0.sessionId }).count == sessions.count,
+                  sessions.allSatisfy({ $0.sessionId > historySinceCursor }),
+                  last == (sessions.map(\.sessionId).max() ?? historySinceCursor),
+                  !more || last > historySinceCursor else {
+                failHistoryRequest(requestId, reason: "历史同步游标异常")
+                return
+            }
+            // Keep the durable cursor at the previous checkpoint until the batch is on disk.
+            for row in sessions where row.endedAt == nil {
+                earliestOpenSession = min(earliestOpenSession ?? row.sessionId, row.sessionId)
+            }
+            pendingHistoryBatch.append(contentsOf: sessions)
+            if more && pendingHistoryBatch.count < 200 {
+                _ = removeHistoryRequest(requestId)
+                requestPlaybackHistorySince(afterSessionId: last)
+                return
+            }
+            _ = removeHistoryRequest(requestId)
+            commitHistoryBatch(next: last, finalPage: !more) { [weak self] ok, count in
+                guard let self, self.historyTransferToken == token else { return }
+                guard ok else {
+                    self.isPlaybackHistorySyncing = false
+                    self.refreshStatsAfterHistorySync = false
+                    return
+                }
+                if more {
+                    self.requestPlaybackHistorySince(afterSessionId: last)
+                } else {
+                    self.isPlaybackHistorySyncing = false
+                    self.playbackHistoryStatus = count == 0 ? "已是最新" : "同步完成"
+                    if self.refreshStatsAfterHistorySync {
+                        self.refreshStatsAfterHistorySync = false
+                        self.refreshPlaybackStats()
+                    }
                 }
             }
 
@@ -7234,46 +7538,48 @@ extension BLETestManager: CBPeripheralDelegate {
         }
     }
 
-    private func handleHistoryRequestCompletion(
-        type: String,
-        requestId: String,
-        received: Int,
-        response: [String: Any]
-    ) {
-        let hasMore = response["hasMore"] as? Bool ?? false
-        if type == "playHistorySince", hasMore,
-           Self.int64Value(response["lastSessionId"]) <= lastSyncedHistorySessionId {
-            failHistoryRequest(requestId, reason: "历史同步游标未推进")
-            return
-        }
-        guard removeHistoryRequest(requestId) != nil else { return }
-        if type == "playHistorySince" {
-            let lastSessionId = Self.int64Value(response["lastSessionId"])
-            if lastSessionId > lastSyncedHistorySessionId {
-                lastSyncedHistorySessionId = lastSessionId
-                PlaybackHistoryStore.shared.saveSyncState(
-                    PlaybackHistorySyncState(lastSyncedSessionId: lastSessionId)
-                )
-            }
-            log(
-                "[HistorySync] since received=\(received) " +
-                    "lastSynced=\(lastSyncedHistorySessionId) hasMore=\(hasMore)"
-            )
-            if hasMore {
-                requestPlaybackHistorySince(afterSessionId: lastSyncedHistorySessionId)
-            } else {
-                isPlaybackHistorySyncing = false
-                playbackHistoryStatus = received == 0 ? "已是最新" : "同步完成"
-                if refreshStatsAfterHistorySync {
-                    refreshStatsAfterHistorySync = false
-                    refreshPlaybackStats()
+    // Only complete pages enter this buffer. The durable cursor can trail the wire
+    // cursor while an open session is still accumulating playback time.
+    private func commitHistoryBatch(next: Int64? = nil, finalPage: Bool = false, completion: ((Bool, Int) -> Void)? = nil) {
+        guard !historyCommitPending, next != nil || !pendingHistoryBatch.isEmpty else { return }
+        let rows = pendingHistoryBatch
+        pendingHistoryBatch.removeAll()
+        let end = next ?? historySinceCursor
+        let checkpoint = min(end, earliestOpenSession.map { $0 - 1 } ?? end)
+        historyCommitPending = true
+        let finish: ([PlaybackHistorySession]?) -> Void = { [weak self] merged in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.historyCommitPending = false
+                guard self.historyPhase != .clearing else { return }
+                if let merged {
+                    self.lastSyncedHistorySessionId = checkpoint
+                    if self.olderHistoryCursor != nil {
+                        // Keep the user's older-page anchor. Reopening history loads the new head.
+                        let current = Dictionary(uniqueKeysWithValues: merged.map { ($0.sessionId, $0) })
+                        self.playbackHistorySessions = self.playbackHistorySessions.map { current[$0.sessionId] ?? $0 }
+                    } else if self.coldCommitted != nil && !finalPage {
+                        self.coldCommitted = merged
+                        let ids = Set(merged.map(\.sessionId))
+                        let extra = self.latestPreview.filter { !ids.contains($0.sessionId) }
+                        self.playbackHistorySessions = Array((merged + extra)
+                            .sorted { $0.sessionId > $1.sessionId }.prefix(PlaybackHistoryStore.maxSessions))
+                    } else {
+                        self.coldCommitted = nil
+                        self.latestPreview.removeAll()
+                        self.playbackHistorySessions = merged
+                    }
+                    if self.olderHistoryCursor == nil { self.hasOlderHistory = true }
+                } else {
+                    self.discardHistoryPreview()
+                    self.playbackHistoryStatus = "历史缓存写入失败，请重试"
                 }
+                completion?(merged != nil, rows.count)
+                self.resumeHistoryIfNeeded()
             }
-        } else if type == "playHistoryPage" {
-            isLoadingMoreHistory = false
-            playbackHistoryStatus = received == 0 ? "没有更多历史" : "已加载更多"
-            log("[HistorySync] page received=\(received) hasMore=\(hasMore)")
         }
+        PlaybackHistoryStore.shared.mergeSessions(rows, checkpoint: checkpoint,
+            onFailure: { finish(nil) }, completion: { finish($0) })
     }
 
     private func decodeHistorySessions(_ items: [[String: Any]]) -> [PlaybackHistorySession] {
@@ -7379,37 +7685,21 @@ extension BLETestManager: CBPeripheralDelegate {
             playbackStateRefreshWorkItem?.cancel()
             playbackStateRefreshWorkItem = nil
             resetCurrentWordFence()
-            currentWordLineIndex = -1
-            currentWordIndex = -1
-            lyric = ""
+            setCurrentWord(line: -1, word: -1, text: "")
+            if isSeeking { playhead = Playhead(positionMs) }
             fullLyricsTrackId = ""
             isFullLyricsCurrent = false
-            requestedFullLyricsTrackIDs.removeAll()
-            completedFullLyricsTrackIDs.removeAll()
-            currentFullLyricsCacheEntry = nil
-            currentFullLyricsCacheDescriptor = nil
+            currentLyricsCacheRecord = nil
             fullLyricsCacheValidationRetryTrackIDs.removeAll()
             fullLyricsBinaryFallbackTrackIDs.removeAll()
             fullLyricsBinaryRetryCounts.removeAll()
-            fullLyricsBinaryTransfer = nil
+            resetFullLyricsTransfer()
             lyricWindowTransfer = nil
             requestedLyricWindowTrackIDs.removeAll()
             fullLyricsUnavailableTrackIDs.removeAll()
             fullLyricsDelayedRetryTrackIDs.removeAll()
             fullLyricsOptionalRefreshTrackIDs.removeAll()
-            requestedLyricSecondaryKeys.removeAll()
-            completedLyricSecondaryKeys.removeAll()
-            ignoredLyricSecondaryPlaceholderKeys.removeAll()
-            pendingLyricSecondaryModes.removeAll()
-            cancelLyricSecondaryTimeouts()
-            lyricSecondaryDeferredRequestWorkItem?.cancel()
-            lyricSecondaryDeferredRequestWorkItem = nil
-            activeLyricSecondaryRequest = nil
-            lyricSecondaryTransfer = nil
-            lyricSecondaryRetryCounts.removeAll()
-            lyricSecondaryFailureCooldownUntilMs.removeAll()
-            translationLyricsState = .idle
-            romanizationLyricsState = .idle
+            invalidateLyricsIdentity()
             lyricDiagnostic = nil
             finishLyricDiagnosticRequest()
             lyricDiagnosticLastUpdatedAt = nil
@@ -7485,14 +7775,8 @@ extension BLETestManager: CBPeripheralDelegate {
             albumArtReceiver.currentAlbumArtID.isEmpty == false
         guard hadTrack else { return }
 
-        fullLyricsRequestStartTimeouts.values.forEach { $0.cancel() }
-        fullLyricsRequestStartTimeouts.removeAll()
-        fullLyricsRequestStartRetryCounts.removeAll()
         resetFullLyricsTransfer()
-        requestedFullLyricsTrackIDs.removeAll()
-        completedFullLyricsTrackIDs.removeAll()
-        currentFullLyricsCacheEntry = nil
-        currentFullLyricsCacheDescriptor = nil
+        currentLyricsCacheRecord = nil
         fullLyricsCacheValidationRetryTrackIDs.removeAll()
         fullLyricsBinaryFallbackTrackIDs.removeAll()
         fullLyricsBinaryRetryCounts.removeAll()
@@ -7502,19 +7786,7 @@ extension BLETestManager: CBPeripheralDelegate {
         fullLyricsUnavailableTrackIDs.removeAll()
         fullLyricsDelayedRetryTrackIDs.removeAll()
         fullLyricsOptionalRefreshTrackIDs.removeAll()
-        requestedLyricSecondaryKeys.removeAll()
-        completedLyricSecondaryKeys.removeAll()
-        ignoredLyricSecondaryPlaceholderKeys.removeAll()
-        pendingLyricSecondaryModes.removeAll()
-        cancelLyricSecondaryTimeouts()
-        lyricSecondaryDeferredRequestWorkItem?.cancel()
-        lyricSecondaryDeferredRequestWorkItem = nil
-        activeLyricSecondaryRequest = nil
-        lyricSecondaryTransfer = nil
-        lyricSecondaryRetryCounts.removeAll()
-        lyricSecondaryFailureCooldownUntilMs.removeAll()
-        translationLyricsState = .idle
-        romanizationLyricsState = .idle
+        invalidateLyricsIdentity()
         lyricTraceFullLyricsRequestAtMs.removeAll()
         lyricTraceFullLyricsStartAtMs.removeAll()
         lyricTraceFirstPlaybackLyricAtMs.removeAll()
@@ -7525,7 +7797,7 @@ extension BLETestManager: CBPeripheralDelegate {
         title = "-"
         artist = "-"
         album = "-"
-        lyric = ""
+        setCurrentWord(line: -1, word: -1, text: "")
         fullLyrics = []
         fullLyricsTrackId = ""
         isFullLyricsCurrent = false
@@ -7534,13 +7806,9 @@ extension BLETestManager: CBPeripheralDelegate {
         lyricDiagnosticLastUpdatedAt = nil
         isPlaying = false
         updateProgressTimerState()
-        positionMs = 0
-        displayPositionMs = 0
-        seekPositionMs = 0
+        playhead = Playhead(0)
         durationMs = 0
         basePlaybackPositionMs = 0
-        currentWordLineIndex = -1
-        currentWordIndex = -1
         resetCurrentWordFence()
         isShowingLastNowPlayingSnapshot = false
         mediaLoadingState = MediaLoadingState()
@@ -7634,20 +7902,15 @@ extension BLETestManager: CBPeripheralDelegate {
 
     private func updateLiveActivityForCurrentLyricIfNeeded(reason: String) -> Bool {
         let presentation = makeLyricsPresentationSnapshot()
+        guard presentation.key != lastLiveActivityLyricsKey else {
+            if reason == "currentWord" { logLiveActivityCurrentWordSkipped() }
+            return false
+        }
         let resolved = resolveCurrentLyric(
             positionMs: displayPositionMs,
             fullLyrics: fullLyrics,
             playbackStateLyric: lyric
         )
-        let lineChanged = presentation.key != lastLiveActivityLyricsKey
-
-        guard lineChanged else {
-            if reason == "currentWord" {
-                logLiveActivityCurrentWordSkipped(resolved: resolved)
-            }
-            return false
-        }
-
         lastLiveActivityLyricTrackID = resolved.trackId
         lastLiveActivityLyricLineIndex = resolved.lineIndex
         lastLiveActivityLyricText = resolved.text
@@ -7667,10 +7930,13 @@ extension BLETestManager: CBPeripheralDelegate {
         return true
     }
 
-    private func logLiveActivityCurrentWordSkipped(resolved: ResolvedLyric) {
+    private func logLiveActivityCurrentWordSkipped() {
         let nowMs = currentTimeMs()
         guard nowMs - lastLiveActivityCurrentWordSkipLogAtMs >= 5_000 else { return }
         lastLiveActivityCurrentWordSkipLogAtMs = nowMs
+        let resolved = resolveCurrentLyric(
+            positionMs: displayPositionMs, fullLyrics: fullLyrics, playbackStateLyric: lyric
+        )
         let throttleMs = appLifecycleState == "active" ? 1_000 : 1_800
         log(
             "[LiveActivityPerf] currentWord same-line skipped " +
@@ -7815,10 +8081,14 @@ extension BLETestManager: CBPeripheralDelegate {
             }
         }
         requestedFullLyricsTrackIDs.insert(trackID)
+        let token = UUID()
+        fullLyricsRequestToken = token
+        requestedValidationDescriptor = nil
+        pendingFullLyricsDescriptor = nil
         fullLyricsRequestCreatedAtMs[trackID] = nowMs
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            guard self.currentTrackID == trackID else { return }
+            guard let self, self.fullLyricsRequestToken == token, self.currentTrackID == trackID,
+                  self.requestedFullLyricsTrackIDs.contains(trackID), !self.isFullLyricsReceiving else { return }
             let nowMs = self.currentTimeMs()
             self.lyricTraceFullLyricsRequestAtMs[trackID] = nowMs
             var detail =
@@ -7834,7 +8104,7 @@ extension BLETestManager: CBPeripheralDelegate {
                let entry = self.currentFullLyricsCacheEntry,
                entry.trackId == trackID,
                self.negotiatedV3Features.contains(.mediaCacheValidationV1) {
-                validationDescriptor = entry.validationDescriptor
+                validationDescriptor = self.currentLyricsCacheRecord?.descriptor
             } else {
                 validationDescriptor = nil
             }
@@ -7872,11 +8142,13 @@ extension BLETestManager: CBPeripheralDelegate {
                     extra["format"] = "zlib-json-v1"
                 }
             }
-            self.sendCommand(
-                cmd: "GET_FULL_LYRICS",
-                extra: extra
-            )
-            self.scheduleFullLyricsRequestStartTimeout(trackID: trackID)
+            self.requestedValidationDescriptor = validationDescriptor
+            if !self.sendCommand(cmd: "GET_FULL_LYRICS", extra: extra) {
+                self.requestedValidationDescriptor = nil
+            }
+            if self.requestedFullLyricsTrackIDs.contains(trackID) && !self.isFullLyricsReceiving {
+                self.scheduleFullLyricsRequestStartTimeout(trackID: trackID)
+            }
         }
     }
 
@@ -7891,6 +8163,8 @@ extension BLETestManager: CBPeripheralDelegate {
             }
             self.fullLyricsRequestStartTimeouts.removeValue(forKey: trackID)
             self.requestedFullLyricsTrackIDs.remove(trackID)
+            self.requestedValidationDescriptor = nil
+            self.pendingFullLyricsDescriptor = nil
             let attempts = (self.fullLyricsRequestStartRetryCounts[trackID] ?? 0) + 1
             self.fullLyricsRequestStartRetryCounts[trackID] = attempts
             guard attempts <= FULL_LYRICS_REQUEST_START_MAX_RETRIES else {
@@ -8012,6 +8286,9 @@ extension BLETestManager: CBPeripheralDelegate {
             return
         }
         lyricWindowTransfer = nil
+        guard !completedFullLyricsTrackIDs.contains(transfer.trackId),
+              transfer.generation == 0 || currentTrackGeneration == 0 ||
+              transfer.generation == currentTrackGeneration else { return }
         guard transfer.chunks.count == transfer.expectedCount else {
             log(
                 "[LyricWindow-iOS] incomplete received=\(transfer.chunks.count) " +
@@ -8075,6 +8352,8 @@ extension BLETestManager: CBPeripheralDelegate {
         fullLyricsRequestStartTimeouts.removeValue(forKey: trackID)?.cancel()
         fullLyricsRequestStartRetryCounts.removeValue(forKey: trackID)
         fullLyricsTimeoutWorkItem?.cancel()
+        requestedValidationDescriptor = nil
+        if completedFullLyricsTrackIDs.remove(trackID) != nil { resetSecondaryDocument() }
         fullLyricsReceivingTrackID = trackID
         fullLyricsExpectedCount = count
         fullLyricsChunks.removeAll()
@@ -8112,25 +8391,25 @@ extension BLETestManager: CBPeripheralDelegate {
     private func handleFullLyricsBinaryChunk(_ data: Data) {
         guard let chunk = BLEBinaryChunkCodec.decode(data, expectedMagic: 0xA2),
               chunk.kindCode == 1,
-              var transfer = fullLyricsBinaryTransfer,
-              transfer.trackId == currentTrackID else { return }
+              let expected = fullLyricsBinaryTransfer?.expectedChunks,
+              fullLyricsBinaryTransfer?.trackId == currentTrackID else { return }
         let index = chunk.index
         let total = chunk.total
-        guard total == transfer.expectedChunks,
+        guard total == expected,
               index >= 0,
-              index < transfer.expectedChunks else {
+              index < expected else {
             log("[FullLyricsV2-iOS] rejected header index=\(index) total=\(total)")
             return
         }
-        transfer.chunks[index] = chunk.payload
-        fullLyricsBinaryTransfer = transfer
+        fullLyricsBinaryTransfer?.chunks[index] = chunk.payload
         if index == 0 || index == total - 1 || index % 10 == 0 {
+            let received = fullLyricsBinaryTransfer?.chunks.count ?? 0
             log(
                 "[FullLyricsV2-iOS] chunk=\(index) " +
-                    "received=\(transfer.chunks.count)/\(total)"
+                    "received=\(received)/\(total)"
             )
             mediaLoadingState.lyric = .fullLyrics(
-                received: transfer.chunks.count,
+                received: received,
                 expected: total
             )
         }
@@ -8350,6 +8629,8 @@ extension BLETestManager: CBPeripheralDelegate {
         fullLyricsRequestStartTimeouts.removeValue(forKey: trackID)?.cancel()
         fullLyricsRequestStartRetryCounts.removeValue(forKey: trackID)
         fullLyricsTimeoutWorkItem?.cancel()
+        requestedValidationDescriptor = nil
+        if completedFullLyricsTrackIDs.remove(trackID) != nil { resetSecondaryDocument() }
         fullLyricsReceivingTrackID = trackID
         fullLyricsExpectedCount = Self.intValue(object["count"])
         fullLyricsChunks.removeAll()
@@ -8565,6 +8846,8 @@ extension BLETestManager: CBPeripheralDelegate {
         let generation = Self.int64Value(object["generation"] ?? object["g"])
         guard trackID == currentTrackID,
               generation == currentTrackGeneration,
+              negotiatedV3Features.contains(.mediaCacheValidationV1),
+              requestedFullLyricsTrackIDs.contains(trackID),
               let descriptor = FullLyricsCacheValidationDescriptor(
                 object: object,
                 trackId: trackID,
@@ -8578,7 +8861,8 @@ extension BLETestManager: CBPeripheralDelegate {
             )
             return
         }
-        currentFullLyricsCacheDescriptor = descriptor
+        pendingFullLyricsDescriptor = descriptor
+        requestedValidationDescriptor = nil
         log(
             "[FullLyricsCacheValidation] metadata accepted trackId=\(trackID) " +
                 "lines=\(descriptor.lineCount) pendingFullTransfer=true"
@@ -8604,6 +8888,10 @@ extension BLETestManager: CBPeripheralDelegate {
             )
             return
         }
+        guard let requested = requestedValidationDescriptor,
+              negotiatedV3Features.contains(.mediaCacheValidationV1),
+              requestedFullLyricsTrackIDs.contains(trackID), !isFullLyricsReceiving else { return }
+        requestedValidationDescriptor = nil
         guard let descriptor = FullLyricsCacheValidationDescriptor(
                 object: object,
                 trackId: trackID,
@@ -8612,15 +8900,21 @@ extension BLETestManager: CBPeripheralDelegate {
                 currentGeneration: currentTrackGeneration
               ),
               let entry = currentFullLyricsCacheEntry,
-              entry.trackId == trackID,
-              entry.validationDescriptor == descriptor,
+              entry.trackId == trackID, entry.matches(title: title, artist: artist),
+              requested == descriptor, currentLyricsCacheRecord?.descriptor == descriptor,
               fullLyricsTrackId == trackID,
               !fullLyrics.isEmpty else {
             rejectFullLyricsCacheValidation(trackID: trackID, reason: "local_cache_mismatch")
             return
         }
 
+        // A window may have landed while verification was in flight. Bind
+        // publication and reuse to the exact immutable entry we validated.
+        resetSecondaryDocument()
+        pendingFullLyricsDescriptor = nil
         currentFullLyricsCacheDescriptor = descriptor
+        fullLyrics = entry.lines.map(Self.lyricLine(from:))
+        isFullLyricsCurrent = true
         fullLyricsRequestStartTimeouts.removeValue(forKey: trackID)?.cancel()
         fullLyricsRequestStartRetryCounts.removeValue(forKey: trackID)
         requestedFullLyricsTrackIDs.remove(trackID)
@@ -8649,11 +8943,30 @@ extension BLETestManager: CBPeripheralDelegate {
             result: "skipped",
             reason: "cache_validation_hit"
         )
+        applySecondaryDescriptor(descriptor, reusePositive: entry.canReuseValidatedSecondary)
+        fulfillSecondaryDemand()
         scheduleLastNowPlayingSnapshotSave(reason: "fullLyrics cache validated", force: true)
         log(
             "[FullLyricsCacheValidation] hit published trackId=\(trackID) " +
                 "lines=\(fullLyrics.count)"
         )
+    }
+
+    private func applySecondaryDescriptor(_ descriptor: FullLyricsCacheValidationDescriptor, reusePositive: Bool) {
+        guard descriptor.schemaVersion == 1, descriptor.lineCount == fullLyrics.count else { return }
+        for mode in LyricSecondaryMode.allCases {
+            let count = mode == .translation ? descriptor.translationLineCount : descriptor.romanizationLineCount
+            guard count == 0 || reusePositive else { continue }
+            if count == 0 {
+                mergeLyricSecondary([:], mode: mode, trackID: currentTrackID)
+                setLyricSecondaryState(.unavailable, mode: mode)
+            } else {
+                verifiedSecondaryModes.insert(mode)
+                setLyricSecondaryState(.ready, mode: mode)
+            }
+            completedLyricSecondaryKeys.insert(lyricSecondaryKey(trackID: currentTrackID, mode: mode))
+            log("[Lyrics-iOS] secondary skipped mode=\(mode.rawValue) items=\(count) reason=validated_descriptor")
+        }
     }
 
     private func rejectFullLyricsCacheValidation(trackID: String, reason: String) {
@@ -8667,8 +8980,11 @@ extension BLETestManager: CBPeripheralDelegate {
         )
         fullLyricsRequestStartTimeouts.removeValue(forKey: trackID)?.cancel()
         requestedFullLyricsTrackIDs.remove(trackID)
-        currentFullLyricsCacheEntry = nil
-        FullLyricsCacheStore.shared.remove(trackId: trackID)
+        requestedValidationDescriptor = nil
+        pendingFullLyricsDescriptor = nil
+        currentLyricsCacheRecord = nil
+        lyricsCacheRevision = UUID()
+        lyricsCacheStore.remove(trackId: trackID)
         guard !fullLyricsCacheValidationRetryTrackIDs.contains(trackID) else {
             log(
                 "[FullLyricsCacheValidation] fallback suppressed reason=retry_limit " +
@@ -8685,6 +9001,8 @@ extension BLETestManager: CBPeripheralDelegate {
         let trackID = object["trackId"] as? String ?? ""
         guard trackID == currentTrackID else { return }
         requestedFullLyricsTrackIDs.remove(trackID)
+        requestedValidationDescriptor = nil
+        pendingFullLyricsDescriptor = nil
         fullLyricsUnavailableTrackIDs.insert(trackID)
         resetFullLyricsTransfer()
         if fullLyricsTrackId != trackID {
@@ -8722,35 +9040,38 @@ extension BLETestManager: CBPeripheralDelegate {
               request.trackId == trackID,
               request.mode == mode,
               request.connectionAttemptId == connectionAttemptId,
+              lyricSecondaryTransfer == nil, !recentSecondaryIDs.contains(transferID),
               !transferID.isEmpty else {
             log("[Lyrics-iOS] secondary discarded stale trackId=\(trackID)")
             return
         }
         let itemCount = Self.intValue(object["itemCount"])
-        guard itemCount > 0 else {
+        recentSecondaryIDs.append(transferID)
+        if recentSecondaryIDs.count > 64 { recentSecondaryIDs.removeFirst() }
+        guard secondaryDeadline.progress(at: monotonicTimeMs()) else {
+            handleLyricSecondaryFailure(trackID: trackID, mode: request.mode,
+                                        reason: "expired start", explicitlyUnavailable: false)
+            return
+        }
+        guard itemCount > 0, itemCount <= fullLyrics.count,
+              object["lineCount"] == nil || Self.intValue(object["lineCount"]) == fullLyrics.count else {
             handleLyricSecondaryFailure(
                 trackID: trackID,
                 mode: mode,
-                reason: "empty transfer",
-                explicitlyUnavailable: true
+                reason: "invalid line or item count",
+                explicitlyUnavailable: false
             )
             return
         }
         lyricSecondaryStartTimeoutWorkItem?.cancel()
         lyricSecondaryStartTimeoutWorkItem = nil
-        lyricSecondaryTransfer = LyricSecondaryTransfer(
-            trackId: trackID,
-            transferId: transferID,
-            mode: mode,
-            itemCount: itemCount,
-            requestToken: request.token,
-            connectionAttemptId: request.connectionAttemptId,
-            lines: [:]
-        )
+        lyricSecondaryTransfer = LyricSecondaryTransfer(transferId: transferID, itemCount: itemCount, request: request)
+        secondaryProgressRevision &+= 1
+        setLyricSecondaryState(.receiving(completed: 0, total: itemCount), mode: mode)
         scheduleLyricSecondaryIdleTimeout(for: request)
         log(
             "[Lyrics-iOS] secondary start mode=\(mode.rawValue) " +
-                "items=\(itemCount)"
+                "items=\(itemCount) transfer=\(transferID) firstMs=\(monotonicTimeMs() - secondaryDeadline.started)"
         )
     }
 
@@ -8759,7 +9080,7 @@ extension BLETestManager: CBPeripheralDelegate {
         let transferID = object["transferId"] as? String ?? ""
         let modeRaw = object["mode"] as? String ?? ""
         guard trackID == currentTrackID,
-              var transfer = lyricSecondaryTransfer,
+              let transfer = lyricSecondaryTransfer,
               let request = activeLyricSecondaryRequest,
               transfer.trackId == trackID,
               transfer.transferId == transferID,
@@ -8768,32 +9089,45 @@ extension BLETestManager: CBPeripheralDelegate {
               transfer.connectionAttemptId == connectionAttemptId else {
             return
         }
-        let lineIndex = Self.intValue(object["lineIndex"])
-        let partIndex = Self.intValue(object["partIndex"])
-        let partCount = Self.intValue(object["partCount"])
-        guard lineIndex >= 0,
-              partIndex >= 0,
-              partIndex < partCount,
-              partCount > 0,
-              let text = object["text"] as? String else {
+        func invalid() {
+            handleLyricSecondaryFailure(trackID: trackID, mode: request.mode,
+                                        reason: "invalid secondary part", explicitlyUnavailable: false)
+        }
+        guard let lineIndex = object["lineIndex"] as? Int, fullLyrics.indices.contains(lineIndex),
+              transfer.lines[lineIndex] != nil || transfer.lines.count < transfer.itemCount,
+              let partIndex = object["partIndex"] as? Int, partIndex >= 0,
+              let partCount = object["partCount"] as? Int, partIndex < partCount,
+              let text = object["text"] as? String else { return invalid() }
+        let lineParts = transfer.lines[lineIndex] ?? LyricSecondaryLineParts(partCount: partCount)
+        guard lineParts.partCount == partCount else { return invalid() }
+        if let old = lineParts.parts[partIndex] {
+            if !old.utf8.elementsEqual(text.utf8) { invalid() }
             return
         }
-        var lineParts = transfer.lines[lineIndex] ?? LyricSecondaryLineParts(
-            partCount: partCount,
-            parts: [:]
-        )
-        guard lineParts.partCount == partCount else { return }
+        guard secondaryDeadline.progress(at: monotonicTimeMs()) else {
+            handleLyricSecondaryFailure(trackID: trackID, mode: request.mode,
+                                        reason: "expired part", explicitlyUnavailable: false)
+            return
+        }
         lineParts.parts[partIndex] = text
-        transfer.lines[lineIndex] = lineParts
-        lyricSecondaryTransfer = transfer
-        scheduleLyricSecondaryIdleTimeout(for: request)
-        if lineParts.parts.count == partCount {
-            let assembled = (0..<partCount).compactMap { lineParts.parts[$0] }.joined()
-            log(
-                "[Lyrics-iOS] secondary line complete line=\(lineIndex) " +
-                    "chars=\(assembled.count) " +
-                    "bytes=\(assembled.data(using: .utf8)?.count ?? 0)"
-            )
+        if lineParts.parts.count == 1 { transfer.lines[lineIndex] = lineParts }
+        secondaryProgressRevision &+= 1
+        guard lineParts.parts.count == partCount else { return }
+        // Unique indexes in 0..<partCount with matching cardinality imply
+        // completeness. Join once, keeping the raw parts for duplicate checks.
+        if partCount == 1 {
+            transfer.completed[lineIndex] = text
+        } else {
+            var joined = ""
+            for index in 0..<partCount {
+                guard let piece = lineParts.parts[index] else { return invalid() }
+                joined += piece
+            }
+            transfer.completed[lineIndex] = joined
+        }
+        let count = transfer.completed.count
+        if count * 10 / transfer.itemCount != (count - 1) * 10 / transfer.itemCount {
+            setLyricSecondaryState(.receiving(completed: count, total: transfer.itemCount), mode: transfer.mode)
         }
     }
 
@@ -8813,25 +9147,18 @@ extension BLETestManager: CBPeripheralDelegate {
             return
         }
 
-        var assembled: [Int: String] = [:]
-        var missing = 0
-        for (lineIndex, lineParts) in transfer.lines {
-            let hasAllParts = lineParts.parts.count == lineParts.partCount &&
-                (0..<lineParts.partCount).allSatisfy { lineParts.parts[$0] != nil }
-            if hasAllParts {
-                assembled[lineIndex] = (0..<lineParts.partCount)
-                    .compactMap { lineParts.parts[$0] }
-                    .joined()
-            } else {
-                missing += 1
-            }
+        guard secondaryDeadline.valid(at: monotonicTimeMs()) else {
+            handleLyricSecondaryFailure(trackID: trackID, mode: request.mode,
+                                        reason: "expired end", explicitlyUnavailable: false)
+            return
         }
-        let itemMissing = max(max(transfer.itemCount - assembled.count, 0), missing)
+        let assembled = transfer.completed
+        let itemMissing = transfer.itemCount - assembled.count
         log(
             "[Lyrics-iOS] secondary end mode=\(transfer.mode.rawValue) " +
                 "completed=\(assembled.count) missing=\(itemMissing)"
         )
-        guard itemMissing == 0 else {
+        guard itemMissing == 0, assembled.count == transfer.itemCount else {
             log(
                 "[Lyrics-iOS] secondary incomplete mode=\(transfer.mode.rawValue) " +
                     "missingLines=\(itemMissing)"
@@ -8844,7 +9171,7 @@ extension BLETestManager: CBPeripheralDelegate {
             )
             return
         }
-        mergeLyricSecondary(
+        let count = mergeLyricSecondary(
             assembled,
             mode: transfer.mode,
             trackID: transfer.trackId
@@ -8858,11 +9185,20 @@ extension BLETestManager: CBPeripheralDelegate {
         cancelLyricSecondaryTimeouts()
         activeLyricSecondaryRequest = nil
         lyricSecondaryTransfer = nil
-        setLyricSecondaryState(.ready, mode: transfer.mode)
+        let displayKey = lyricSecondaryKey(trackID: trackID, mode: transfer.mode)
+        requestedLyricSecondaryKeys.remove(displayKey)
+        if count > 0 {
+            verifiedSecondaryModes.insert(transfer.mode)
+            pendingSecondaryDisplay[displayKey] = (transferID, secondaryDeadline.started)
+            setLyricSecondaryState(.ready, mode: transfer.mode)
+        } else {
+            setLyricSecondaryState(.unavailable, mode: transfer.mode)
+        }
         saveFullLyricsCacheIfCurrent(reason: "secondary \(transfer.mode.rawValue)")
         log(
             "[Lyrics-iOS] secondary publish mode=\(transfer.mode.rawValue) " +
-                "lines=\(assembled.count)"
+                "lines=\(assembled.count) transfer=\(transferID) retry=\(request.retryCount) " +
+                "requestToPublishMs=\(monotonicTimeMs() - secondaryDeadline.started)"
         )
         requestNextLyricSecondaryIfPossible()
     }
@@ -8874,6 +9210,7 @@ extension BLETestManager: CBPeripheralDelegate {
         let trackID = object["trackId"] as? String ?? currentTrackID
         let modeRaw = object["mode"] as? String ?? ""
         guard trackID == currentTrackID,
+              lyricSecondaryTransfer == nil || isError,
               let mode = LyricSecondaryMode(rawValue: modeRaw),
               let request = activeLyricSecondaryRequest,
               request.trackId == trackID,
@@ -8892,53 +9229,73 @@ extension BLETestManager: CBPeripheralDelegate {
             trackID: trackID,
             mode: mode,
             reason: reason,
-            explicitlyUnavailable: !isError
+            explicitlyUnavailable: !isError && (reason.isEmpty || reason == "not available"),
+            retryable: isError || ["busy", "lyrics loading", "prepare failed", "read timeout",
+                                   "MTU changed", "repack failed"].contains(reason)
         )
     }
 
+    @discardableResult
     private func mergeLyricSecondary(
         _ values: [Int: String],
         mode: LyricSecondaryMode,
         trackID: String
-    ) {
-        guard trackID == currentTrackID,
-              fullLyricsTrackId == trackID else { return }
-        fullLyrics = fullLyrics.map { line in
-            let rawValue = values[line.index]
-            let value = sanitizedSecondaryText(rawValue)
-            if rawValue != nil, value == nil {
-                let key = "\(trackID)|\(mode.rawValue)|\(line.index)"
-                if !ignoredLyricSecondaryPlaceholderKeys.contains(key) {
-                    ignoredLyricSecondaryPlaceholderKeys.insert(key)
-                    log(
-                        "[Lyrics-iOS] secondary ignored placeholder " +
-                            "mode=\(mode.rawValue) line=\(line.index)"
-                    )
-                }
-            }
-            switch mode {
-            case .translation:
-                return LyricLine(
-                    index: line.index,
-                    timeMs: line.timeMs,
-                    durationMs: line.durationMs,
-                    text: line.text,
-                    translation: value ?? sanitizedSecondaryText(line.translation),
-                    romanization: sanitizedSecondaryText(line.romanization),
-                    words: line.words
-                )
-            case .romanization:
-                return LyricLine(
-                    index: line.index,
-                    timeMs: line.timeMs,
-                    durationMs: line.durationMs,
-                    text: line.text,
-                    translation: sanitizedSecondaryText(line.translation),
-                    romanization: value ?? sanitizedSecondaryText(line.romanization),
-                    words: line.words
-                )
-            }
+    ) -> Int {
+        guard trackID == currentTrackID, fullLyricsTrackId == trackID else { return 0 }
+        var count = 0
+        var changed = false
+        var result = fullLyrics
+        for index in result.indices {
+            let line = result[index]
+            let value = sanitizedSecondaryText(values[line.index])
+            if value != nil { count += 1 }
+            let old = mode == .translation ? line.translation : line.romanization
+            guard old != value else { continue }
+            // A complete response replaces this language, including lines
+            // which are now absent. Never certify old text by line count.
+            result[index] = LyricLine(
+                index: line.index, timeMs: line.timeMs, durationMs: line.durationMs, text: line.text,
+                translation: mode == .translation ? value : line.translation,
+                romanization: mode == .romanization ? value : line.romanization,
+                words: line.words
+            )
+            changed = true
         }
+        if changed { fullLyrics = result }
+        return count
+    }
+
+    private func resetSecondaryDocument() {
+        lyricsCacheRevision = UUID()
+        cancelLyricSecondaryTimeouts()
+        lyricSecondaryDeferredRequestWorkItem?.cancel()
+        lyricSecondaryDeferredRequestWorkItem = nil
+        activeLyricSecondaryRequest = nil
+        lyricSecondaryTransfer = nil
+        pendingLyricSecondaryModes.removeAll()
+        scheduledSecondaryRetries.removeAll()
+        requestedLyricSecondaryKeys.removeAll()
+        completedLyricSecondaryKeys.removeAll()
+        verifiedSecondaryModes.removeAll()
+        pendingSecondaryDisplay.removeAll()
+        lyricSecondaryRetryCounts.removeAll()
+        lyricSecondaryFailureCooldownUntilMs.removeAll()
+        setLyricSecondaryState(.idle, mode: .translation)
+        setLyricSecondaryState(.idle, mode: .romanization)
+    }
+
+    private func invalidateLyricsIdentity() {
+        lyricsIdentityToken = UUID()
+        fullLyricsRequestToken = UUID()
+        requestedValidationDescriptor = nil
+        pendingFullLyricsDescriptor = nil
+        currentFullLyricsCacheDescriptor = nil
+        fullLyricsRequestStartTimeouts.values.forEach { $0.cancel() }
+        fullLyricsRequestStartTimeouts.removeAll()
+        fullLyricsRequestStartRetryCounts.removeAll()
+        requestedFullLyricsTrackIDs.removeAll()
+        completedFullLyricsTrackIDs.removeAll()
+        resetSecondaryDocument()
     }
 
     private func resetFullLyricsTransfer() {
@@ -8975,15 +9332,20 @@ extension BLETestManager: CBPeripheralDelegate {
         trackID: String,
         isFinal: Bool
     ) {
+        guard currentTrackID == trackID, !lines.isEmpty else { return }
+        // Ignore a window arriving after a complete, verified document.
+        if !isFinal && completedFullLyricsTrackIDs.contains(trackID) { return }
         let existingByIndex: [Int: LyricLine]
         if fullLyricsTrackId == trackID {
-            existingByIndex = Dictionary(uniqueKeysWithValues: fullLyrics.map { ($0.index, $0) })
+            existingByIndex = Dictionary(fullLyrics.lazy.map { ($0.index, $0) }, uniquingKeysWith: { _, last in last })
         } else {
             existingByIndex = [:]
         }
         let incomingLines = lines
             .map { line in
-                guard let existing = existingByIndex[line.index] else { return line }
+                guard let existing = existingByIndex[line.index],
+                      existing.timeMs == line.timeMs,
+                      existing.text == line.text else { return line }
                 return LyricLine(
                     index: line.index,
                     timeMs: line.timeMs,
@@ -9009,6 +9371,20 @@ extension BLETestManager: CBPeripheralDelegate {
         } else {
             sortedLines = incomingLines
         }
+        if isFinal {
+            resetSecondaryDocument()
+            requestedFullLyricsTrackIDs.remove(trackID)
+            requestedValidationDescriptor = nil
+            currentFullLyricsCacheDescriptor = nil
+            if let pending = pendingFullLyricsDescriptor,
+               pending.schemaVersion == 1, pending.lineCount == sortedLines.count,
+               sortedLines.enumerated().allSatisfy({ $0.offset == $0.element.index }),
+               pending.translationLineCount > 0 || !lines.contains(where: { sanitizedSecondaryText($0.translation) != nil }),
+               pending.romanizationLineCount > 0 || !lines.contains(where: { sanitizedSecondaryText($0.romanization) != nil }) {
+                currentFullLyricsCacheDescriptor = pending
+            }
+            pendingFullLyricsDescriptor = nil
+        }
         fullLyrics = sortedLines
         fullLyricsTrackId = trackID
         isFullLyricsCurrent = true
@@ -9030,10 +9406,13 @@ extension BLETestManager: CBPeripheralDelegate {
             traceDetail += " sinceRequestMs=\(nowMs - requestAt)"
         }
         log(traceDetail)
-        let wordsCount = sortedLines.reduce(0) { $0 + $1.words.count }
-        let transCount = sortedLines.filter { sanitizedSecondaryText($0.translation) != nil }.count
-        let romaCount = sortedLines.filter { sanitizedSecondaryText($0.romanization) != nil }.count
+        if isFinal, let descriptor = currentFullLyricsCacheDescriptor {
+            applySecondaryDescriptor(descriptor, reusePositive: false)
+        }
+        let transCount = fullLyrics.lazy.filter { sanitizedSecondaryText($0.translation) != nil }.count
+        let romaCount = fullLyrics.lazy.filter { sanitizedSecondaryText($0.romanization) != nil }.count
         if isFinal {
+            let wordsCount = sortedLines.reduce(0) { $0 + $1.words.count }
             completedFullLyricsTrackIDs.insert(trackID)
             mediaLoadingState.lyric = .ready(lineCount: sortedLines.count)
             if transCount > 0 {
@@ -9043,6 +9422,7 @@ extension BLETestManager: CBPeripheralDelegate {
                 romanizationLyricsState = .ready
             }
             saveFullLyricsCacheIfCurrent(reason: "fullLyrics")
+            fulfillSecondaryDemand()
             log(
                 "[FullLyrics] end count=\(fullLyrics.count) " +
                     "transCount=\(transCount) romaCount=\(romaCount)"
@@ -9052,6 +9432,7 @@ extension BLETestManager: CBPeripheralDelegate {
                     "words=\(wordsCount) transCount=\(transCount) romaCount=\(romaCount)"
             )
         } else {
+            fulfillSecondaryDemand()
             if case .fullLyrics = mediaLoadingState.lyric {
                 mediaLoadingState.lyric = .fullLyrics(
                     received: sortedLines.count,
@@ -9077,20 +9458,24 @@ extension BLETestManager: CBPeripheralDelegate {
         title: String,
         artist: String
     ) {
-        FullLyricsCacheStore.shared.load(
+        let identity = lyricsIdentityToken
+        let revision = lyricsCacheRevision
+        lyricsCacheStore.loadRecord(
             trackId: trackID,
             title: title,
             artist: artist
-        ) { [weak self] entry in
-            guard let self,
-                  let entry,
-                  self.currentTrackID == trackID,
+        ) { [weak self] record in
+            guard let self, let record,
+                  self.lyricsIdentityToken == identity, self.lyricsCacheRevision == revision,
+                  record.entry.matches(title: self.title, artist: self.artist),
+                  self.currentTrackID == trackID, !self.isFullLyricsReceiving,
                   !self.completedFullLyricsTrackIDs.contains(trackID) else {
                 return
             }
+            let entry = record.entry
             let lines = entry.lines.map(Self.lyricLine(from:))
             guard !lines.isEmpty else { return }
-            self.currentFullLyricsCacheEntry = entry
+            self.currentLyricsCacheRecord = record
             self.fullLyrics = lines.sorted { $0.index < $1.index }
             self.fullLyricsTrackId = trackID
             self.isFullLyricsCurrent = true
@@ -9122,38 +9507,31 @@ extension BLETestManager: CBPeripheralDelegate {
               !isShowingLastNowPlayingSnapshot else {
             return
         }
-        let cachedLines = fullLyrics.map(Self.cacheLine(from:))
-        // The remote QRC fingerprint covers Sony's complete word-timing model,
-        // while this transfer intentionally carries words only around the
-        // current line. Validate the transmitted shape here and persist a
-        // separate local checksum for corruption detection.
-        let descriptor = currentFullLyricsCacheDescriptor?.matchesCachedLines(cachedLines) == true
-            ? currentFullLyricsCacheDescriptor
-            : nil
-        let localContentFingerprint = descriptor.map { _ in
-            FullLyricsCacheEntry.localContentFingerprint(
-                title: title,
-                artist: artist,
-                lines: cachedLines
-            )
+        // Copy only the immutable array reference on the main thread. The
+        // cache queue converts words, checks coverage and computes the local
+        // digest. A newer document may replace this one before that finishes.
+        let snapshot = fullLyrics
+        let track = currentTrackID
+        let identity = lyricsIdentityToken
+        let revision = UUID()
+        lyricsCacheRevision = revision
+        currentLyricsCacheRecord = nil
+        let savedAt = Date()
+        let candidate = currentFullLyricsCacheDescriptor.flatMap { source -> FullLyricsCacheValidationDescriptor? in
+            guard source.translationLineCount == 0 || verifiedSecondaryModes.contains(.translation),
+                  source.romanizationLineCount == 0 || verifiedSecondaryModes.contains(.romanization)
+            else { return nil }
+            return source
         }
-        let entry = FullLyricsCacheEntry(
-            version: FullLyricsCacheEntry.version,
-            trackId: currentTrackID,
-            title: title,
-            artist: artist,
-            album: album,
-            lines: cachedLines,
-            savedAt: Date(),
-            fingerprint: descriptor?.fingerprint,
-            localContentFingerprint: localContentFingerprint,
-            schemaVersion: descriptor?.schemaVersion,
-            expectedLineCount: descriptor?.lineCount,
-            expectedTranslationLineCount: descriptor?.translationLineCount,
-            expectedRomanizationLineCount: descriptor?.romanizationLineCount
-        )
-        currentFullLyricsCacheEntry = entry
-        FullLyricsCacheStore.shared.save(entry)
+        lyricsCacheStore.save(preparing: { [title, artist, album] in
+            FullLyricsCacheStore.Record(trackId: track, title: title, artist: artist, album: album,
+                lines: snapshot.map(Self.cacheLine(from:)), savedAt: savedAt, candidate: candidate)
+        }) { [weak self] record in
+            guard let self, self.lyricsIdentityToken == identity, self.lyricsCacheRevision == revision,
+                  self.currentTrackID == track, self.fullLyricsTrackId == track,
+                  record.entry.matches(title: self.title, artist: self.artist) else { return }
+            self.currentLyricsCacheRecord = record
+        }
         log(
             "[FullLyricsCache] save queued reason=\(reason) " +
                 "trackId=\(currentTrackID) lines=\(fullLyrics.count)"
@@ -9173,9 +9551,7 @@ extension BLETestManager: CBPeripheralDelegate {
             self.artist = snapshot.artist
             self.album = snapshot.album
             self.isPlaying = false
-            self.positionMs = snapshot.positionMs
-            self.displayPositionMs = snapshot.positionMs
-            self.seekPositionMs = snapshot.positionMs
+            self.playhead = Playhead(snapshot.positionMs)
             self.durationMs = snapshot.durationMs
             self.basePlaybackPositionMs = snapshot.positionMs
             self.fullLyrics = snapshot.lyricLines.map(Self.lyricLine(from:))
@@ -9495,8 +9871,6 @@ extension BLETestManager: CBPeripheralDelegate {
             locallyResolvedLyric = local.text
         }
 
-        currentWordLineIndex = effectiveLineIndex
-        currentWordIndex = effectiveWordIndex
         RealtimeTraceStore.shared.record(
             stage: "currentWordPublished",
             trackId: trackID,
@@ -9542,15 +9916,12 @@ extension BLETestManager: CBPeripheralDelegate {
             : nil
         if isSameTrackId(incoming: trackID, current: fullLyricsTrackId),
            let line = fullLyricLine(withIndex: effectiveLineIndex) ?? lineByOffset {
-            lyric = line.text
-        } else if let locallyResolvedLyric {
-            lyric = locallyResolvedLyric
+            locallyResolvedLyric = line.text
         }
+        setCurrentWord(line: effectiveLineIndex, word: effectiveWordIndex, text: locallyResolvedLyric)
 
         if !isSeeking {
-            positionMs = calibratedPositionMs
-            displayPositionMs = calibratedPositionMs
-            seekPositionMs = calibratedPositionMs
+            playhead = Playhead(calibratedPositionMs)
             basePlaybackPositionMs = calibratedPositionMs
             playbackAnchorElapsedMs = progressTimeMs()
             confirmLyricsPresentationClock()
@@ -9611,7 +9982,7 @@ extension BLETestManager: CBPeripheralDelegate {
                 ? positionMs.clamped(to: 0...durationMs)
                 : 0
             if displayPositionMs != stablePosition {
-                displayPositionMs = stablePosition
+                playhead.display = stablePosition
             }
             return
         }
@@ -9706,14 +10077,14 @@ extension BLETestManager: CBPeripheralDelegate {
         guard progressAnchorTransportEpoch == connectionTransportEpoch, !isSeeking else { return }
         guard durationMs > 0 else {
             if displayPositionMs != 0 {
-                displayPositionMs = 0
+                playhead.display = 0
             }
             return
         }
         guard isPlaying else {
             let stablePosition = positionMs.clamped(to: 0...durationMs)
             if displayPositionMs != stablePosition {
-                displayPositionMs = stablePosition
+                playhead.display = stablePosition
             }
             return
         }
@@ -9725,7 +10096,7 @@ extension BLETestManager: CBPeripheralDelegate {
         let interpolated = (basePlaybackPositionMs + scaledElapsedMs)
             .clamped(to: 0...durationMs)
         if interpolated != displayPositionMs {
-            displayPositionMs = interpolated
+            playhead.display = interpolated
         }
     }
 

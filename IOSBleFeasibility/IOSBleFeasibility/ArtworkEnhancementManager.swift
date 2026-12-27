@@ -34,6 +34,7 @@ struct ArtworkEnhancementRequest {
 }
 
 struct ArtworkEnhancementResult {
+    var cacheStats: (files: Int, bytes: Int64)? = nil
     let artworkId: String
     let sourceHash: String
     let image: UIImage
@@ -96,9 +97,14 @@ final class ArtworkEnhancementManager {
         .workingColorSpace: CGColorSpaceCreateDeviceRGB(),
         .outputColorSpace: CGColorSpaceCreateDeviceRGB()
     ])
+    private let tokenLock = NSLock()
     private var activeRequestTokens: [String: UUID] = [:]
 
-    private init() {}
+    private let storageRoot: URL?
+    private var statsWaiters: [(Int, Int64) -> Void] = []
+    private var maintenanceScheduled = false
+
+    init(storageRoot: URL? = nil) { self.storageRoot = storageRoot }
 
     func normalizedTargetPixelSize(_ value: Int) -> Int {
         Self.targetPixelSizeOptions.min { abs($0 - value) < abs($1 - value) } ?? Self.defaultTargetPixelSize
@@ -106,6 +112,15 @@ final class ArtworkEnhancementManager {
 
     func normalizedSharpness(_ value: Double) -> Double {
         Self.sharpnessOptions.min { abs($0 - value) < abs($1 - value) } ?? Self.defaultSharpness
+    }
+
+    func loadEnhancedArtwork(artworkId: String, target: Int, sharpness: Double,
+                             completion: @escaping (ArtworkEnhancementResult?) -> Void) {
+        queue.async {
+            let result = self.cachedEnhancedArtwork(artworkId: artworkId,
+                targetPixelSize: target, sharpness: sharpness)
+            DispatchQueue.main.async { completion(result) }
+        }
     }
 
     func cachedEnhancedArtwork(
@@ -158,32 +173,68 @@ final class ArtworkEnhancementManager {
         completion: @escaping (Result<ArtworkEnhancementResult, Error>) -> Void
     ) {
         let token = UUID()
+        let id = request.artworkId
+        tokenLock.withLock { activeRequestTokens[id] = token }
         queue.async { [weak self] in
             guard let self else { return }
-            self.activeRequestTokens[request.artworkId] = token
-            let start = Date()
-            do {
-                let result = try self.performEnhancement(
-                    request: request,
-                    token: token,
-                    logger: logger
-                )
-                DispatchQueue.main.async {
-                    completion(.success(result))
+            let result = Result {
+                try self.ensureNotCancelled(artworkId: id, token: token)
+                return try self.performEnhancement(request: request, token: token, logger: logger)
+            }
+            DispatchQueue.main.async {
+                // A replacement may arrive after encoding, before main-thread delivery.
+                let current = self.tokenLock.withLock {
+                    guard self.activeRequestTokens[id] == token else { return false }
+                    self.activeRequestTokens[id] = nil
+                    return true
                 }
-            } catch {
-                let elapsed = Int(Date().timeIntervalSince(start) * 1_000)
-                logger("[ArtworkEnhance] failed reason=\(error.localizedDescription) costMs=\(elapsed)")
-                DispatchQueue.main.async {
-                    completion(.failure(error))
-                }
+                completion(current ? result : .failure(EnhancementError.cancelled))
             }
         }
     }
 
     func cancel(artworkId: String) {
-        queue.async { [weak self] in
-            self?.activeRequestTokens[artworkId] = UUID()
+        tokenLock.withLock { activeRequestTokens[artworkId] = nil }
+    }
+
+    func loadCacheStats(_ completion: @escaping (Int, Int64) -> Void) {
+        queue.async {
+            self.statsWaiters.append(completion)
+            guard self.statsWaiters.count == 1 else { return }
+            self.queue.async {
+                let callbacks = self.statsWaiters
+                self.statsWaiters.removeAll()
+                let stats = self.cacheStats()
+                DispatchQueue.main.async { callbacks.forEach { $0(stats.files, stats.bytes) } }
+            }
+            guard !self.maintenanceScheduled else { return }
+            self.maintenanceScheduled = true
+            self.queue.asyncAfter(deadline: .now() + 1) { self.repairLatestPointers() }
+        }
+    }
+
+    // Never remove an unreadable pointer or a pointer that another version now owns.
+    func repairLatestPointers() {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: cacheDirectory(), includingPropertiesForKeys: nil) else { return }
+        repairBatch(urls.filter { $0.lastPathComponent.hasSuffix("_latest_v1.json") }[...])
+    }
+
+    private func repairBatch(_ urls: ArraySlice<URL>) {
+        for url in urls.prefix(32) {
+            guard let meta = readMetadata(from: url),
+                  latestMetadataURL(artworkId: meta.artworkId) == url,
+                  meta.cacheKey.count == 64, meta.cacheKey.allSatisfy({ $0.isHexDigit }) else { continue }
+            do {
+                _ = try FileManager.default.attributesOfItem(atPath: imageURL(cacheKey: meta.cacheKey).path)
+            } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+                if readMetadata(from: url)?.cacheKey == meta.cacheKey {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            } catch { continue }
+        }
+        if urls.count > 32 {
+            queue.asyncAfter(deadline: .now() + 0.02) { self.repairBatch(urls.dropFirst(32)) }
         }
     }
 
@@ -371,8 +422,12 @@ final class ArtworkEnhancementManager {
                 "sha256=\(metadata.sha256)"
         )
         logger("[ArtworkEnhance] success totalCostMs=\(metadata.processingTimeMs)")
-        cleanupCache(protectedCacheKey: cacheKey)
+        let cleanupStart = DispatchTime.now().uptimeNanoseconds
+        let stats = cleanupCache(protectedCacheKey: cacheKey)
+        let cleanupMs = (DispatchTime.now().uptimeNanoseconds - cleanupStart) / 1_000_000
+        logger("[ArtworkEnhance] cleanupMs=\(cleanupMs) statsReady=\(stats != nil)")
         return ArtworkEnhancementResult(
+            cacheStats: stats,
             artworkId: request.artworkId,
             sourceHash: sourceHash,
             image: enhancedImage,
@@ -412,46 +467,47 @@ final class ArtworkEnhancementManager {
     }
 
     private func ensureNotCancelled(artworkId: String, token: UUID) throws {
-        if activeRequestTokens[artworkId] != token {
+        if tokenLock.withLock({ activeRequestTokens[artworkId] != token }) {
             throw EnhancementError.cancelled
         }
     }
 
-    private func cleanupCache(protectedCacheKey: String) {
-        let directory = cacheDirectory()
-        guard let urls = try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
+    func cleanupCache(protectedCacheKey: String) -> (files: Int, bytes: Int64)? {
+        let fm = FileManager.default
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        guard let urls = try? fm.contentsOfDirectory(at: cacheDirectory(),
+            includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return nil }
+        var rows: [(url: URL, date: Date, size: Int64)] = []
+        var bytes: Int64 = 0
+        for url in urls where url.pathExtension.lowercased() == "jpg" {
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  let size = values.fileSize else { return nil }
+            bytes += Int64(size)
+            rows.append((url, values.contentModificationDate ?? .distantPast, Int64(size)))
         }
-        let imageURLs = urls.filter { $0.pathExtension.lowercased() == "jpg" }
-        let totalBytes = imageURLs.reduce(Int64(0)) { partial, url in
-            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
-            return partial + Int64(values?.fileSize ?? 0)
+        var count = rows.count
+        guard count > 500 || bytes > 300_000_000 else { return (count, bytes) }
+        rows.sort {
+            if $0.date == $1.date { return $0.url.lastPathComponent < $1.url.lastPathComponent }
+            return $0.date < $1.date
         }
-        guard imageURLs.count > 500 || totalBytes > 300_000_000 else { return }
-
-        let sorted = imageURLs.sorted {
-            let left = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let right = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return left < right
-        }
-        var currentCount = imageURLs.count
-        var currentBytes = totalBytes
-        for url in sorted {
-            let cacheKey = url.deletingPathExtension().lastPathComponent
-            guard cacheKey != protectedCacheKey else { continue }
-            let size = Int64((try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
-            try? FileManager.default.removeItem(at: url)
-            try? FileManager.default.removeItem(at: metadataURL(cacheKey: cacheKey))
-            currentCount -= 1
-            currentBytes -= size
-            if currentCount <= 500 && currentBytes <= 300_000_000 {
-                break
+        for row in rows {
+            if count <= 500 && bytes <= 300_000_000 { break }
+            let key = row.url.deletingPathExtension().lastPathComponent
+            guard key != protectedCacheKey else { continue }
+            let metaURL = metadataURL(cacheKey: key)
+            let meta = readMetadata(from: metaURL)
+            do { try fm.removeItem(at: row.url) }
+            catch { if fm.fileExists(atPath: row.url.path) { continue } }
+            count -= 1
+            bytes -= row.size
+            if let meta, meta.cacheKey == key {
+                let latest = latestMetadataURL(artworkId: meta.artworkId)
+                if readMetadata(from: latest)?.cacheKey == key { try? fm.removeItem(at: latest) }
             }
+            try? fm.removeItem(at: metaURL)
         }
+        return (count, bytes)
     }
 
     private func readMetadata(from url: URL) -> ArtworkEnhancedMetadata? {
@@ -460,6 +516,7 @@ final class ArtworkEnhancementManager {
     }
 
     private func cacheDirectory() -> URL {
+        if let storageRoot { return storageRoot }
         let documents = FileManager.default.urls(
             for: .documentDirectory,
             in: .userDomainMask
